@@ -1,0 +1,176 @@
+import 'package:dartchess/dartchess.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:lichess_mobile/src/model/analysis/game_review.dart';
+import 'package:lichess_mobile/src/model/common/eval.dart';
+import 'package:lichess_mobile/src/model/common/node.dart';
+
+void main() {
+  group('evalToWinPct', () {
+    test('returns 50% at 0 cp', () {
+      expect(evalToWinPct(0, null), closeTo(50.0, 0.01));
+    });
+
+    test('returns 100% for positive mate and 0% for negative mate', () {
+      expect(evalToWinPct(null, 3), 100.0);
+      expect(evalToWinPct(null, -2), 0.0);
+    });
+
+    test('is symmetric around 50%', () {
+      expect(evalToWinPct(200, null) + evalToWinPct(-200, null), closeTo(100.0, 0.01));
+    });
+  });
+
+  group('moveAccuracy', () {
+    test('returns 100 when win percentage does not drop', () {
+      expect(moveAccuracy(55.0, 55.0), closeTo(100.0, 0.01));
+      expect(moveAccuracy(55.0, 60.0), closeTo(100.0, 0.01));
+    });
+
+    test('decreases monotonically as win loss increases', () {
+      final smallLoss = moveAccuracy(50.0, 48.0);
+      final bigLoss = moveAccuracy(50.0, 30.0);
+      expect(smallLoss, greaterThan(bigLoss));
+      expect(bigLoss, greaterThanOrEqualTo(0.0));
+    });
+  });
+
+  group('classifyMove', () {
+    test('prioritizes brilliant over great and best', () {
+      expect(
+        classifyMove(winLoss: 0.0, playedBest: true, onlyGood: true, sacrificed: true),
+        MoveQuality.brilliant,
+      );
+    });
+
+    test('classifies only good best move as great', () {
+      expect(
+        classifyMove(winLoss: 0.2, playedBest: true, onlyGood: true, sacrificed: false),
+        MoveQuality.great,
+      );
+    });
+
+    test('matches chess-assistant win loss thresholds', () {
+      expect(
+        classifyMove(winLoss: 0.5, playedBest: true, onlyGood: false, sacrificed: false),
+        MoveQuality.best,
+      );
+      expect(
+        classifyMove(winLoss: 2.0, playedBest: false, onlyGood: false, sacrificed: false),
+        MoveQuality.excellent,
+      );
+      expect(
+        classifyMove(winLoss: 5.0, playedBest: false, onlyGood: false, sacrificed: false),
+        MoveQuality.good,
+      );
+      expect(
+        classifyMove(winLoss: 10.0, playedBest: false, onlyGood: false, sacrificed: false),
+        MoveQuality.inaccuracy,
+      );
+      expect(
+        classifyMove(winLoss: 20.0, playedBest: false, onlyGood: false, sacrificed: false),
+        MoveQuality.mistake,
+      );
+      expect(
+        classifyMove(winLoss: 20.1, playedBest: false, onlyGood: false, sacrificed: false),
+        MoveQuality.blunder,
+      );
+    });
+  });
+
+  group('isOnlyGoodMove', () {
+    test('returns true when best exceeds second-best by at least 1.5 pawns', () {
+      expect(
+        isOnlyGoodMove(
+          evalBefore: const ExternalEval(cp: 200, mate: null),
+          secondBestEvalBefore: const ExternalEval(cp: 50, mate: null),
+          mover: .white,
+        ),
+        isTrue,
+      );
+      expect(
+        isOnlyGoodMove(
+          evalBefore: const ExternalEval(cp: -200, mate: null),
+          secondBestEvalBefore: const ExternalEval(cp: -40, mate: null),
+          mover: .black,
+        ),
+        isTrue,
+      );
+    });
+
+    test('returns false when gap is under 1.5 pawns', () {
+      expect(
+        isOnlyGoodMove(
+          evalBefore: const ExternalEval(cp: 120, mate: null),
+          secondBestEvalBefore: const ExternalEval(cp: 0, mate: null),
+          mover: .white,
+        ),
+        isFalse,
+      );
+    });
+  });
+
+  group('sideMaterial and isMaterialSacrifice', () {
+    test('computes initial material as 39 per side', () {
+      expect(sideMaterial(Chess.initial, .white), 39);
+      expect(sideMaterial(Chess.initial, .black), 39);
+    });
+
+    test('detects material sacrifice when down at least 2 points after opponent reply', () {
+      // Equal material (Q vs Q) — normal capture is not a sacrifice.
+      final before = Chess.fromSetup(Setup.parseFen('4k3/8/8/8/8/8/8/3QK2q w - - 0 1'));
+      final after = before.play(Move.parse('d1h1')!);
+      expect(
+        isMaterialSacrifice(beforePosition: before, afterPosition: after, mover: .white),
+        isFalse,
+      );
+
+      // White sacrifices a rook for a pawn (diffBefore = -1, after Black recaptures diff = -5).
+      final sacBefore = Chess.fromSetup(Setup.parseFen('4k3/4p3/8/8/8/8/r7/4R2K w - - 0 1'));
+      final sacAfter = sacBefore.play(Move.parse('e1e7')!);
+      final sacReply = sacAfter.play(Move.parse('e8e7')!);
+      expect(
+        isMaterialSacrifice(
+          beforePosition: sacBefore,
+          afterPosition: sacAfter,
+          afterReplyPosition: sacReply,
+          mover: .white,
+        ),
+        isTrue,
+      );
+    });
+  });
+
+  group('buildServerEvalPass', () {
+    test('marks all steps missing when no server evals are present', () {
+      final root = Root.fromPgnMoves('e4 e5 Nf3 Nc6');
+      final steps = collectMainlineSteps(root.view);
+      final pass1 = buildServerEvalPass(steps);
+
+      expect(pass1.hasServerEvals, isFalse);
+      expect(pass1.reviews, isEmpty);
+      expect(pass1.missingEvalIndices.length, 4);
+    });
+
+    test('grades moves from server evals and flags best moves as great candidates', () {
+      final root = Root.fromPgnMoves('e4 e5');
+      final e4 = root.children.first;
+      e4.lichessAnalysisComments = [
+        PgnComment(eval: PgnEvaluation.pawns(pawns: 0.25)),
+      ];
+      final e5 = e4.children.first;
+      e5.lichessAnalysisComments = [
+        PgnComment(eval: PgnEvaluation.pawns(pawns: 0.25)),
+      ];
+
+      final steps = collectMainlineSteps(root.view);
+      final pass1 = buildServerEvalPass(steps);
+
+      expect(pass1.hasServerEvals, isTrue);
+      expect(pass1.reviews.length, 2);
+      expect(pass1.missingEvalIndices, isEmpty);
+      expect(pass1.greatCandidateIndices, isNotEmpty);
+      expect(pass1.reviews[steps[0].path]?.quality, MoveQuality.best);
+      expect(pass1.reviews[steps[1].path]?.quality, MoveQuality.best);
+    });
+  });
+}

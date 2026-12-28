@@ -4,9 +4,11 @@ import 'package:fast_immutable_collections/fast_immutable_collections.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:lichess_mobile/src/model/analysis/analysis_controller.dart';
 import 'package:lichess_mobile/src/model/analysis/analysis_preferences.dart';
+import 'package:lichess_mobile/src/model/analysis/game_review_controller.dart';
 import 'package:lichess_mobile/src/model/engine/position_evaluator.dart';
 import 'package:lichess_mobile/src/model/settings/board_preferences.dart';
 import 'package:lichess_mobile/src/view/analysis/analysis_board.dart';
+import 'package:lichess_mobile/src/view/analysis/game_review_view.dart';
 
 class const GameAnalysisBoard({
   required final AnalysisOptions options,
@@ -52,6 +54,17 @@ class _GameAnalysisBoardState()
       analysisState.isComputerAnalysisAllowed &&
       analysisState.isServerAnalysisEnabled &&
       analysisPrefs.showAnnotations;
+
+  @override
+  Annotation? get extraAnnotation {
+    if (!analysisState.isComputerAnalysisAllowed || !analysisPrefs.showAnnotations) return null;
+    final review = ref.watch(
+      gameReviewControllerProvider(
+        widget.options,
+      ).select((s) => s.summary?.reviewsByPath[analysisState.currentPath]),
+    );
+    return review != null ? moveQualityAnnotation(review.quality) : null;
+  }
 
   @override
   void onUserMove(Move move) => ref

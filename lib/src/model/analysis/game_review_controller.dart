@@ -1,0 +1,408 @@
+import 'dart:async';
+
+import 'package:dartchess/dartchess.dart';
+import 'package:fast_immutable_collections/fast_immutable_collections.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:lichess_mobile/src/model/analysis/analysis_controller.dart';
+import 'package:lichess_mobile/src/model/analysis/game_review.dart';
+import 'package:lichess_mobile/src/model/common/chess.dart';
+import 'package:lichess_mobile/src/model/common/eval.dart';
+import 'package:lichess_mobile/src/model/common/uci.dart';
+import 'package:lichess_mobile/src/model/engine/engine.dart';
+import 'package:lichess_mobile/src/model/engine/engine_providers.dart';
+import 'package:lichess_mobile/src/model/engine/engine_spec.dart';
+import 'package:lichess_mobile/src/model/engine/engine_utils.dart';
+import 'package:lichess_mobile/src/model/engine/evaluation_preferences.dart';
+import 'package:lichess_mobile/src/service/weights_service.dart';
+import 'package:logging/logging.dart';
+import 'package:multistockfish/multistockfish.dart';
+
+final _logger = Logger('GameReviewController');
+
+/// Default search depth for the local Stockfish 19 pass in game review.
+///
+/// Mirrors chess-assistant's minimum depth of 14 in release builds so evaluations stay stable.
+const kGameReviewDepth = kDebugMode ? 12 : 14;
+
+/// Lifecycle state of a hybrid post-game review.
+enum GameReviewStatus() { idle, running, done, cancelled, error }
+
+/// Immutable state exposed by [gameReviewControllerProvider].
+@immutable
+class GameReviewState {
+  const GameReviewState({
+    this.status = .idle,
+    this.summary,
+    this.reviewedCount = 0,
+    this.totalCount = 0,
+    this.isFullLocalFallback = false,
+    this.errorMessage,
+  });
+
+  static const initial = GameReviewState();
+
+  final GameReviewStatus status;
+  final GameReviewSummary? summary;
+  final int reviewedCount;
+  final int totalCount;
+  final bool isFullLocalFallback;
+  final String? errorMessage;
+
+  bool get isRunning => status == .running;
+
+  double? get progress => totalCount > 0 ? (reviewedCount / totalCount).clamp(0.0, 1.0) : null;
+
+  GameReviewState copyWith({
+    GameReviewStatus? status,
+    GameReviewSummary? summary,
+    int? reviewedCount,
+    int? totalCount,
+    bool? isFullLocalFallback,
+    String? errorMessage,
+    bool clearSummary = false,
+    bool clearError = false,
+  }) {
+    return GameReviewState(
+      status: status ?? this.status,
+      summary: clearSummary ? null : (summary ?? this.summary),
+      reviewedCount: reviewedCount ?? this.reviewedCount,
+      totalCount: totalCount ?? this.totalCount,
+      isFullLocalFallback: isFullLocalFallback ?? this.isFullLocalFallback,
+      errorMessage: clearError ? null : (errorMessage ?? this.errorMessage),
+    );
+  }
+}
+
+/// Provider running hybrid post-game review (Lichess server evals + targeted local Stockfish 19).
+final gameReviewControllerProvider = NotifierProvider.autoDispose
+    .family<GameReviewController, GameReviewState, AnalysisOptions>(
+      GameReviewController.new,
+      name: 'GameReviewControllerProvider',
+    );
+
+class _PositionEvalResult {
+  const _PositionEvalResult({required this.primary, this.secondary, this.bestMove});
+
+  final ExternalEval primary;
+  final ExternalEval? secondary;
+  final String? bestMove;
+}
+
+class GameReviewController(final AnalysisOptions options) extends Notifier<GameReviewState> {
+  bool _cancelled = false;
+  Search? _activeSearch;
+
+  @override
+  GameReviewState build() {
+    ref.onDispose(() {
+      _cancelled = true;
+      _activeSearch?.stop();
+      _activeSearch = null;
+    });
+    return GameReviewState.initial;
+  }
+
+  /// Runs the hybrid game review for the current analysis game.
+  ///
+  /// Pass 1 immediately classifies every mainline move from Lichess server evaluations when
+  /// available (`Brilliant`, `Best`, `Excellent`, `Good`, `Inaccuracy`, `Mistake`, `Blunder`).
+  /// Pass 2 runs on-device Stockfish 19 (`multiPv: 2`) only on `Best` candidates (to upgrade
+  /// qualifying moves to `Great`) and any positions missing a server evaluation.
+  /// When no server evaluations exist, falls back to local Stockfish 19 across the entire game.
+  Future<void> runReview({int depth = kGameReviewDepth}) async {
+    if (state.isRunning) return;
+
+    final analysisState = ref.read(analysisControllerProvider(options)).value;
+    if (analysisState == null || !analysisState.isComputerAnalysisAllowed) return;
+
+    final steps = collectMainlineSteps(analysisState.root);
+    if (steps.isEmpty) return;
+
+    _cancelled = false;
+    final pass1 = buildServerEvalPass(steps);
+    final reviewsByPath = Map<UciPath, MoveReview>.of(pass1.reviews.unlock);
+
+    final positionsToEval = <int>{};
+    if (pass1.hasServerEvals) {
+      for (final idx in pass1.greatCandidateIndices) {
+        positionsToEval.add(idx);
+      }
+      for (final idx in pass1.missingEvalIndices) {
+        final hasBefore = idx == 0
+            ? steps[0].beforePosition == Chess.initial
+            : serverEvalForPosition(steps[idx - 1].branch) != null;
+        final hasAfter = serverEvalForPosition(steps[idx].branch) != null;
+        if (!hasBefore) positionsToEval.add(idx);
+        if (!hasAfter) positionsToEval.add(idx + 1);
+      }
+    } else {
+      for (int i = 0; i <= steps.length; i++) {
+        positionsToEval.add(i);
+      }
+    }
+
+    final orderedPositions = positionsToEval.toList()..sort();
+
+    // Publish the instant server-eval pass immediately before starting any local engine work.
+    state = GameReviewState(
+      status: orderedPositions.isEmpty ? .done : .running,
+      summary: pass1.hasServerEvals
+          ? GameReviewSummary.fromReviews(reviewsByPath.values, usedServerAnalysis: true)
+          : null,
+      reviewedCount: 0,
+      totalCount: orderedPositions.length,
+      isFullLocalFallback: !pass1.hasServerEvals,
+    );
+
+    if (orderedPositions.isEmpty) return;
+
+    final evalPrefs = ref.read(engineEvaluationPreferencesProvider);
+    final spec = await _resolveSpec(analysisState.variant, steps.first.beforePosition);
+    if (!ref.mounted || _cancelled) return;
+
+    final subscription = ref.listen<AsyncValue<Engine>>(engineProvider(spec), (_, _) {});
+    try {
+      final engine = await ref.read(engineProvider(spec).future);
+      if (!ref.mounted || _cancelled) return;
+
+      final localCache = <int, _PositionEvalResult>{};
+      final reviewGameToken = options.contextId;
+      int completed = 0;
+
+      for (final posIndex in orderedPositions) {
+        if (!ref.mounted || _cancelled) break;
+
+        final position = posIndex < steps.length
+            ? steps[posIndex].beforePosition
+            : steps.last.afterPosition;
+
+        final needsMultiPv2 =
+            !pass1.hasServerEvals ||
+            pass1.greatCandidateIndices.contains(posIndex) ||
+            pass1.missingEvalIndices.contains(posIndex);
+
+        final result = await _evaluatePosition(
+          engine: engine,
+          position: position,
+          variant: analysisState.variant,
+          depth: depth,
+          threads: evalPrefs.numEngineCores,
+          multiPv: needsMultiPv2 ? 2 : 1,
+          gameToken: reviewGameToken,
+        );
+        if (!ref.mounted || _cancelled) break;
+
+        if (result != null) {
+          localCache[posIndex] = result;
+        }
+
+        _recomputeAffectedMoves(
+          steps: steps,
+          posIndex: posIndex,
+          pass1: pass1,
+          localCache: localCache,
+          reviewsByPath: reviewsByPath,
+        );
+
+        completed++;
+        state = state.copyWith(
+          summary: GameReviewSummary.fromReviews(
+            reviewsByPath.values,
+            usedServerAnalysis: pass1.hasServerEvals,
+          ),
+          reviewedCount: completed,
+          totalCount: orderedPositions.length,
+        );
+      }
+
+      if (!ref.mounted) return;
+      state = state.copyWith(
+        status: _cancelled ? .cancelled : .done,
+        summary: GameReviewSummary.fromReviews(
+          reviewsByPath.values,
+          usedServerAnalysis: pass1.hasServerEvals,
+        ),
+        reviewedCount: completed,
+        totalCount: orderedPositions.length,
+      );
+    } catch (e, st) {
+      _logger.warning('Game review failed', e, st);
+      if (!ref.mounted) return;
+      state = state.copyWith(
+        status: _cancelled ? .cancelled : .error,
+        errorMessage: _cancelled ? null : e.toString(),
+      );
+    } finally {
+      _activeSearch = null;
+      subscription.close();
+    }
+  }
+
+  /// Stops an in-progress review while keeping any grades already computed.
+  void cancel() {
+    if (!state.isRunning) return;
+    _cancelled = true;
+    _activeSearch?.stop();
+    _activeSearch = null;
+    state = state.copyWith(status: .cancelled);
+  }
+
+  /// Cancels any active review and clears all computed grades.
+  void clear() {
+    _cancelled = true;
+    _activeSearch?.stop();
+    _activeSearch = null;
+    state = GameReviewState.initial;
+  }
+
+  void _recomputeAffectedMoves({
+    required List<MainlineStep> steps,
+    required int posIndex,
+    required ServerEvalPassResult pass1,
+    required Map<int, _PositionEvalResult> localCache,
+    required Map<UciPath, MoveReview> reviewsByPath,
+  }) {
+    final indicesToUpdate = <int>{
+      if (posIndex < steps.length &&
+          (!pass1.hasServerEvals ||
+              pass1.greatCandidateIndices.contains(posIndex) ||
+              pass1.missingEvalIndices.contains(posIndex)))
+        posIndex,
+      if (posIndex > 0 && (!pass1.hasServerEvals || pass1.missingEvalIndices.contains(posIndex - 1)))
+        posIndex - 1,
+    };
+
+    for (final stepIdx in indicesToUpdate) {
+      final step = steps[stepIdx];
+      final localBefore = localCache[stepIdx];
+      final localAfter = localCache[stepIdx + 1];
+
+      final serverBefore = stepIdx == 0
+          ? (step.beforePosition == Chess.initial ? const ExternalEval(cp: 25, mate: null) : null)
+          : serverEvalForPosition(steps[stepIdx - 1].branch);
+      final serverAfter = serverEvalForPosition(step.branch);
+
+      final evalBefore = pass1.hasServerEvals && !pass1.missingEvalIndices.contains(stepIdx)
+          ? (serverBefore ?? localBefore?.primary)
+          : (localBefore?.primary ?? serverBefore);
+      final evalAfter = pass1.hasServerEvals && !pass1.missingEvalIndices.contains(stepIdx)
+          ? (serverAfter ?? localAfter?.primary)
+          : (localAfter?.primary ?? serverAfter);
+
+      if (evalBefore == null || evalAfter == null) continue;
+
+      final secondBest = localBefore?.secondary;
+      final bestMove = localBefore?.bestMove ?? evalBefore.bestMove;
+
+      reviewsByPath[step.path] = gradeMove(
+        ply: step.ply,
+        path: step.path,
+        san: step.branch.sanMove.san,
+        beforePosition: step.beforePosition,
+        afterPosition: step.afterPosition,
+        afterReplyPosition: stepIdx + 1 < steps.length ? steps[stepIdx + 1].afterPosition : null,
+        mover: step.mover,
+        evalBefore: evalBefore,
+        evalAfter: evalAfter,
+        bestEvalForOnlyGood: localBefore?.primary,
+        secondBestEvalBefore: secondBest,
+        bestMove: bestMove,
+      );
+    }
+  }
+
+  Future<_PositionEvalResult?> _evaluatePosition({
+    required Engine engine,
+    required Position position,
+    required Variant variant,
+    required int depth,
+    required int threads,
+    required int multiPv,
+    required Object gameToken,
+  }) async {
+    if (position.isCheckmate) {
+      return _PositionEvalResult(
+        primary: ExternalEval(cp: null, mate: position.turn == .white ? -1 : 1),
+      );
+    }
+    if (position.isStalemate || position.isInsufficientMaterial) {
+      return const _PositionEvalResult(primary: ExternalEval(cp: 0, mate: null));
+    }
+
+    final search = engine.search(
+      SearchRequest(
+        initialPosition: position,
+        moves: const IListConst([]),
+        variant: variant,
+        limit: DepthLimit(depth),
+        threads: threads,
+        multiPv: multiPv,
+        game: gameToken,
+      ),
+    );
+    _activeSearch = search;
+
+    final bestByPv = <int, UciInfo>{};
+    final sub = search.infos.listen((info) {
+      if (info.isLowerBound || info.isUpperBound) return;
+      final existing = bestByPv[info.multiPv];
+      if (existing == null || info.depth >= existing.depth) {
+        bestByPv[info.multiPv] = info;
+      }
+    });
+
+    try {
+      final bestMove = await search.bestMove;
+      if (_cancelled) return null;
+
+      final pv1 = bestByPv[1];
+      if (pv1 == null) return null;
+
+      final whiteSign = position.turn == .white ? 1 : -1;
+      final primary = _uciInfoToWhiteEval(pv1, whiteSign);
+      final pv2 = bestByPv[2];
+      final secondary = pv2 != null ? _uciInfoToWhiteEval(pv2, whiteSign) : null;
+
+      return _PositionEvalResult(
+        primary: primary,
+        secondary: secondary,
+        bestMove: bestMove ?? pv1.pv.firstOrNull,
+      );
+    } finally {
+      await sub.cancel();
+      if (identical(_activeSearch, search)) {
+        _activeSearch = null;
+      }
+    }
+  }
+
+  ExternalEval _uciInfoToWhiteEval(UciInfo info, int whiteSign) {
+    return ExternalEval(
+      cp: info.cp != null ? info.cp! * whiteSign : null,
+      mate: info.mate != null ? info.mate! * whiteSign : null,
+      depth: info.depth,
+      bestMove: info.pv.firstOrNull,
+    );
+  }
+
+  Future<EngineSpec> _resolveSpec(Variant variant, Position initialPosition) async {
+    final flavor = officialStockfishVariants.contains(variant) &&
+            !hasNonStandardMaterial(initialPosition)
+        ? ref.read(engineEvaluationPreferencesProvider).enginePref.flavor
+        : StockfishFlavor.variant;
+
+    switch (flavor) {
+      case StockfishFlavor.variant:
+        return const StockfishSpec.fairy();
+      case StockfishFlavor.light:
+        return const StockfishSpec.light();
+      case StockfishFlavor.latestNoNNUE:
+        final nnueService = ref.read(stockfishNnueServiceProvider);
+        if (await nnueService.checkNNUEFile()) {
+          return StockfishSpec.latest(nnuePath: nnueService.nnueFile.path);
+        }
+        return const StockfishSpec.light();
+    }
+  }
+}

@@ -85,6 +85,9 @@ abstract class AnalysisBoardState<
   /// E.g. for the study board to add pgn shapes and variations arrows.
   ISet<Shape> get extraShapes => ISet();
 
+  /// Override to display a custom annotation on the current move, e.g. from local game review.
+  Annotation? get extraAnnotation => null;
+
   /// Filters to identify the correct engine evaluation provider instance.
   EngineEvaluationFilters get engineEvaluationFilters;
 
@@ -236,7 +239,7 @@ abstract class AnalysisBoardState<
     final boardPrefs = ref.watch(boardPreferencesProvider);
 
     final currentNode = analysisState.currentNode;
-    final annotation = showAnnotations ? makeAnnotation(currentNode.nags) : null;
+    final annotation = extraAnnotation ?? (showAnnotations ? makeAnnotation(currentNode.nags) : null);
     final sanMove = currentNode.sanMove;
 
     final position = analysisState.currentPosition;

@@ -147,6 +147,9 @@ class const DebouncedPgnTreeView({
   /// Whether to show NAG annotations like '!' and '??'.
   final bool shouldShowAnnotations = true,
 
+  /// Optional per-path badges from local game review, overriding NAG symbols and colors.
+  final IMap<UciPath, ({String symbol, Color color})>? moveReviewBadges,
+
   /// Whether to show comments associated with the moves.
   final bool shouldShowComments = true,
 
@@ -247,6 +250,7 @@ class _DebouncedPgnTreeViewState() extends ConsumerState<DebouncedPgnTreeView> {
       params: (
         shouldShowComputerAnalysis: widget.shouldShowComputerAnalysis,
         shouldShowAnnotations: widget.shouldShowAnnotations,
+        moveReviewBadges: widget.moveReviewBadges,
         shouldShowComments: widget.shouldShowComments,
         currentMoveKey: currentMoveKey,
         pathToCurrentMove: pathToCurrentMove,
@@ -282,6 +286,9 @@ typedef _PgnTreeViewParams = ({
 
   /// Whether to show NAG annotations like '!' and '??'.
   bool shouldShowAnnotations,
+
+  /// Optional per-path badges from local game review, overriding NAG symbols and colors.
+  IMap<UciPath, ({String symbol, Color color})>? moveReviewBadges,
 
   /// Whether to show comments associated with the moves.
   bool shouldShowComments,
@@ -1175,11 +1182,14 @@ class const InlineMove({
     final san = branch.sanMove.san.startsWith('P')
         ? branch.sanMove.san.substring(1)
         : branch.sanMove.san;
+    final reviewBadge = params.shouldShowAnnotations ? params.moveReviewBadges?[path] : null;
     final moveWithNag =
         san +
-        (branch.nags != null && params.shouldShowAnnotations
-            ? moveAnnotationChar(branch.nags!)
-            : '');
+        (reviewBadge != null
+            ? reviewBadge.symbol
+            : (branch.nags != null && params.shouldShowAnnotations
+                  ? moveAnnotationChar(branch.nags!)
+                  : ''));
 
     final nag = params.shouldShowAnnotations ? branch.nags?.firstOrNull : null;
     final ply = branch.position.ply;
@@ -1234,7 +1244,7 @@ class const InlineMove({
                       color: isPremove
                           // TODO Possibly choose a more suitable color
                           ? LichessColors.brag
-                          : _textColor(context, isCurrentMove ? 1 : 0.9, nag: nag),
+                          : reviewBadge?.color ?? _textColor(context, isCurrentMove ? 1 : 0.9, nag: nag),
                     ),
                   ),
                 ],

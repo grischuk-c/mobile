@@ -19,6 +19,7 @@ class const ServerAnalysisSummary({
   required final Future<void> Function() onRequestServerAnalysis,
   final LightUser? whiteUser,
   final LightUser? blackUser,
+  final Widget? gameReviewSection,
   super.key,
 }) extends ConsumerWidget {
   @override
@@ -29,6 +30,29 @@ class const ServerAnalysisSummary({
 
     final serverAnalysisAllowed = serverAnalysisSource != null;
     if (analysisPrefs.enableServerAnalysis == false || !serverAnalysisAllowed) {
+      if (gameReviewSection != null) {
+        return ListView(
+          children: [
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 16.0),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(context.l10n.computerAnalysisDisabled),
+                  if (serverAnalysisAllowed)
+                    FilledButton.tonal(
+                      onPressed: () {
+                        ref.read(analysisPreferencesProvider.notifier).toggleServerAnalysis();
+                      },
+                      child: Text(context.l10n.enable),
+                    ),
+                ],
+              ),
+            ),
+            gameReviewSection!,
+          ],
+        );
+      }
       return Center(
         child: Padding(
           padding: const EdgeInsets.symmetric(vertical: 16.0),
@@ -51,6 +75,57 @@ class const ServerAnalysisSummary({
       );
     }
 
+    final requestSection = currentGameAnalysis == serverAnalysisSource
+        ? const Center(
+            child: Padding(
+              padding: EdgeInsets.symmetric(vertical: 16.0),
+              child: WaitingForServerAnalysis(),
+            ),
+          )
+        : Center(
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 16.0),
+              child: Builder(
+                builder: (context) {
+                  Future<void>? pendingRequest;
+                  return StatefulBuilder(
+                    builder: (context, setState) {
+                      return FutureBuilder<void>(
+                        future: pendingRequest,
+                        builder: (context, snapshot) {
+                          return FilledButton.tonal(
+                            onPressed: ref.watch(authControllerProvider) == null
+                                ? () {
+                                    showSnackBar(context, context.l10n.youNeedAnAccountToDoThat);
+                                  }
+                                : snapshot.connectionState == ConnectionState.waiting
+                                ? null
+                                : () {
+                                    setState(() {
+                                      pendingRequest = onRequestServerAnalysis().catchError((
+                                        Object e,
+                                      ) {
+                                        if (context.mounted) {
+                                          showSnackBar(
+                                            context,
+                                            e.toString(),
+                                            type: SnackBarType.error,
+                                          );
+                                        }
+                                      });
+                                    });
+                                  },
+                            child: Text(context.l10n.requestAComputerAnalysis),
+                          );
+                        },
+                      );
+                    },
+                  );
+                },
+              ),
+            ),
+          );
+
     return playersAnalysis != null
         ? ListView(
             children: [
@@ -67,69 +142,15 @@ class const ServerAnalysisSummary({
                 whiteUser: whiteUser,
                 blackUser: blackUser,
               ),
+              if (gameReviewSection != null) gameReviewSection!,
             ],
           )
+        : gameReviewSection != null
+        ? ListView(children: [requestSection, gameReviewSection!])
         : Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Spacer(),
-              if (currentGameAnalysis == serverAnalysisSource)
-                const Center(
-                  child: Padding(
-                    padding: EdgeInsets.symmetric(vertical: 16.0),
-                    child: WaitingForServerAnalysis(),
-                  ),
-                )
-              else
-                Center(
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 16.0),
-                    child: Builder(
-                      builder: (context) {
-                        Future<void>? pendingRequest;
-                        return StatefulBuilder(
-                          builder: (context, setState) {
-                            return FutureBuilder<void>(
-                              future: pendingRequest,
-                              builder: (context, snapshot) {
-                                return FilledButton.tonal(
-                                  onPressed: ref.watch(authControllerProvider) == null
-                                      ? () {
-                                          showSnackBar(
-                                            context,
-                                            context.l10n.youNeedAnAccountToDoThat,
-                                          );
-                                        }
-                                      : snapshot.connectionState == ConnectionState.waiting
-                                      ? null
-                                      : () {
-                                          setState(() {
-                                            pendingRequest = onRequestServerAnalysis().catchError((
-                                              Object e,
-                                            ) {
-                                              if (context.mounted) {
-                                                showSnackBar(
-                                                  context,
-                                                  e.toString(),
-                                                  type: SnackBarType.error,
-                                                );
-                                              }
-                                            });
-                                          });
-                                        },
-                                  child: Text(context.l10n.requestAComputerAnalysis),
-                                );
-                              },
-                            );
-                          },
-                        );
-                      },
-                    ),
-                  ),
-                ),
-              const Spacer(),
-            ],
+            children: [const Spacer(), requestSection, const Spacer()],
           );
   }
 }
