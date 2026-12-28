@@ -241,7 +241,7 @@ class _TabbedBodyState() extends State<_TabbedBody> with SingleTickerProviderSta
     tabs = [
       AnalysisTab.explorer,
       AnalysisTab.moves,
-      if (widget.options case ArchivedGame()) AnalysisTab.summary,
+      if (widget.options case ArchivedGame() || Pgn() || Standalone()) AnalysisTab.summary,
       if (widget.showMoveTimes) AnalysisTab.moveTimes,
       if (widget.options case ActiveCorrespondenceGame()) AnalysisTab.conditionalPremoves,
     ];
@@ -422,7 +422,9 @@ class const _Body({
                   : null,
               onRequestServerAnalysis: ref.read(ctrlProvider.notifier).requestServerAnalysis,
               gameReviewSection: GameReviewCard(options: options),
-            ),
+            )
+          else if (options case Pgn() || Standalone())
+            ListView(children: [GameReviewCard(options: options)]),
           if (tabs.contains(AnalysisTab.moveTimes))
             ListView(
               children: [
