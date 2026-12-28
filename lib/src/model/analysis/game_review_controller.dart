@@ -167,7 +167,7 @@ class GameReviewController(final AnalysisOptions options) extends Notifier<GameR
       if (!ref.mounted || _cancelled) return;
 
       final localCache = <int, _PositionEvalResult>{};
-      final reviewGameToken = options.contextId;
+      final reviewGameToken = options.contextId.value;
       int completed = 0;
 
       for (final posIndex in orderedPositions) {

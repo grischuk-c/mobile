@@ -1182,7 +1182,8 @@ class const InlineMove({
     final san = branch.sanMove.san.startsWith('P')
         ? branch.sanMove.san.substring(1)
         : branch.sanMove.san;
-    final reviewBadge = params.shouldShowAnnotations ? params.moveReviewBadges?[path] : null;
+    final badges = params.moveReviewBadges;
+    final reviewBadge = params.shouldShowAnnotations && badges != null ? badges[path] : null;
     final moveWithNag =
         san +
         (reviewBadge != null
