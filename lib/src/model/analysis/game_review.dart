@@ -62,6 +62,16 @@ double moveAccuracy(double winBefore, double winAfter) {
   return acc.clamp(0.0, 100.0);
 }
 
+/// Standard piece value used for material and sacrifice checks.
+int roleValue(Role role) => switch (role) {
+  .pawn => 1,
+  .knight => 3,
+  .bishop => 3,
+  .rook => 5,
+  .queen => 9,
+  .king => 0,
+};
+
 /// Returns the standard material count (P=1, N/B=3, R=5, Q=9) for [side] in [position].
 int sideMaterial(Position position, Side side) {
   final board = position.board;
@@ -72,14 +82,70 @@ int sideMaterial(Position position, Side side) {
       board.piecesOf(side, .queen).size * 9;
 }
 
+/// Returns the total number of legal moves available in [position].
+int legalMoveCount(Position position) =>
+    position.legalMoves.values.fold(0, (count, to) => count + to.size);
+
+/// Returns all pieces of [side] attacking [target] in [board].
+List<Piece> _attackersOf(Board board, Square target, Side side) {
+  final result = <Piece>[];
+  for (final sq in board.bySide(side).squares) {
+    final piece = board.pieceAt(sq);
+    if (piece == null) continue;
+    if (attacks(piece, sq, board.occupied).has(target)) {
+      result.add(piece);
+    }
+  }
+  return result;
+}
+
+/// Whether [move] puts the moved minor/major piece genuinely en prise (Chess.com-style sacrifice).
+///
+/// Works for both accepted and declined sacrifices without waiting for future plies:
+/// - The moved piece must be N, B, R, or Q (never king or pawn).
+/// - Net value risked (`movedValue - capturedValue`) must be at least 2 points (so equal trades
+///   like `Bxc6` or `Qxd5` are excluded).
+/// - Either the destination square is undefended while attacked by the opponent, or it is attacked
+///   by a non-king opponent piece worth at least 2 points less than the moved piece.
+bool isOfferedPieceSacrifice({
+  required Position beforePosition,
+  required Position afterPosition,
+  required Move? move,
+  required Side mover,
+}) {
+  if (move is! NormalMove) return false;
+  final movedPiece = afterPosition.board.pieceAt(move.to);
+  if (movedPiece == null || movedPiece.color != mover) return false;
+  final movedValue = roleValue(movedPiece.role);
+  if (movedValue < 3) return false;
+
+  final capturedPiece = beforePosition.board.pieceAt(move.to);
+  final capturedValue = capturedPiece != null ? roleValue(capturedPiece.role) : 0;
+  if (movedValue - capturedValue < 2) return false;
+
+  final enemyAttackers = _attackersOf(afterPosition.board, move.to, mover.opposite);
+  if (enemyAttackers.isEmpty) return false;
+
+  final defenders = _attackersOf(afterPosition.board, move.to, mover);
+  if (defenders.isEmpty) return true;
+
+  for (final attacker in enemyAttackers) {
+    if (attacker.role == .king) continue;
+    if (movedValue - roleValue(attacker.role) >= 2) return true;
+  }
+  return false;
+}
+
 /// Classifies a move based on win-% loss and tactical/material flags.
 ///
-/// Mirrors `classifyMove` from chess-assistant.
+/// Mirrors Chess.com's expected-points thresholds (matching `chess-assistant`) while also emitting
+/// [MoveQuality.miss] when failing to punish an opponent's mistake/blunder.
 MoveQuality classifyMove({
   required double winLoss,
   required bool playedBest,
   required bool onlyGood,
   required bool sacrificed,
+  bool isMiss = false,
 }) {
   if (playedBest && sacrificed) return .brilliant;
   if (playedBest && onlyGood) return .great;
@@ -87,6 +153,7 @@ MoveQuality classifyMove({
   if (winLoss <= 2.0) return .excellent;
   if (winLoss <= 5.0) return .good;
   if (winLoss <= 10.0) return .inaccuracy;
+  if (isMiss) return .miss;
   if (winLoss <= 20.0) return .mistake;
   return .blunder;
 }
@@ -106,20 +173,25 @@ bool isOnlyGoodMove({
 
 /// Whether the move played from [beforePosition] to [afterPosition] sacrificed material.
 ///
-/// Because a player's own move cannot lose their own pieces immediately, this checks the material
-/// balance after the opponent's reply ([afterReplyPosition]) when available — mirroring
-/// chess-assistant's `(dAfter <= -2) && (dAfter < dBefore)` condition on real game lines.
+/// Checks the material balance after the player's own recapture ([afterRecapturePosition]) when
+/// available so ordinary trades (like `30... Kf8 31. hxg6 fxg6`) are not mistaken for sacrifices
+/// mid-exchange. Falls back to [afterReplyPosition], then [afterPosition].
+///
+/// Requires both ending down material (`diffAfter <= -2`) and actually dropping at least 2 points
+/// compared to [beforePosition] (`diffAfter - diffBefore <= -2`), so losing a single pawn while
+/// already down material is not flagged as a sacrifice.
 bool isMaterialSacrifice({
   required Position beforePosition,
   required Position afterPosition,
   Position? afterReplyPosition,
+  Position? afterRecapturePosition,
   required Side mover,
 }) {
   final opponent = mover.opposite;
   final diffBefore = sideMaterial(beforePosition, mover) - sideMaterial(beforePosition, opponent);
-  final checkPos = afterReplyPosition ?? afterPosition;
+  final checkPos = afterRecapturePosition ?? afterReplyPosition ?? afterPosition;
   final diffAfter = sideMaterial(checkPos, mover) - sideMaterial(checkPos, opponent);
-  return diffAfter <= -2 && diffAfter < diffBefore;
+  return diffAfter <= -2 && (diffAfter - diffBefore) <= -2;
 }
 
 /// One reviewed mainline move.
@@ -157,38 +229,63 @@ MoveReview gradeMove({
   required int ply,
   required UciPath path,
   required String san,
+  Move? move,
   required Position beforePosition,
   required Position afterPosition,
   Position? afterReplyPosition,
+  Position? afterRecapturePosition,
   required Side mover,
   required Eval evalBefore,
   required Eval evalAfter,
   Eval? bestEvalForOnlyGood,
   Eval? secondBestEvalBefore,
+  double? prevOpponentWinLoss,
   String? bestMove,
 }) {
   final winBefore = evalWinPctForSide(evalBefore, mover);
   final winAfter = evalWinPctForSide(evalAfter, mover);
   final winLoss = math.max(0.0, winBefore - winAfter);
 
+  final legalCount = legalMoveCount(beforePosition);
+  final isForced = legalCount <= 1;
+
   final playedBest = winLoss <= 0.5;
-  final onlyGood = isOnlyGoodMove(
-    evalBefore: bestEvalForOnlyGood ?? evalBefore,
-    secondBestEvalBefore: secondBestEvalBefore,
-    mover: mover,
-  );
-  final sacrificed = isMaterialSacrifice(
-    beforePosition: beforePosition,
-    afterPosition: afterPosition,
-    afterReplyPosition: afterReplyPosition,
-    mover: mover,
-  );
+  final onlyGood =
+      !isForced &&
+      isOnlyGoodMove(
+        evalBefore: bestEvalForOnlyGood ?? evalBefore,
+        secondBestEvalBefore: secondBestEvalBefore,
+        mover: mover,
+      );
+  // Chess.com-style Brilliant: a sound, non-forced sacrifice that keeps the mover playable/winning
+  // and isn't played when already overwhelmingly winning.
+  final eligibleForBrilliant = !isForced && winAfter >= 35.0 && winBefore <= 92.0;
+  final offeredSacrifice =
+      eligibleForBrilliant &&
+      isOfferedPieceSacrifice(
+        beforePosition: beforePosition,
+        afterPosition: afterPosition,
+        move: move,
+        mover: mover,
+      );
+  final acceptedSacrifice =
+      eligibleForBrilliant &&
+      isMaterialSacrifice(
+        beforePosition: beforePosition,
+        afterPosition: afterPosition,
+        afterReplyPosition: afterReplyPosition,
+        afterRecapturePosition: afterRecapturePosition,
+        mover: mover,
+      );
+  final sacrificed = offeredSacrifice || acceptedSacrifice;
+  final isMiss = prevOpponentWinLoss != null && prevOpponentWinLoss >= 10.0 && winLoss >= 10.0;
 
   final quality = classifyMove(
     winLoss: winLoss,
     playedBest: playedBest,
     onlyGood: onlyGood,
     sacrificed: sacrificed,
+    isMiss: isMiss,
   );
 
   return MoveReview(
@@ -392,16 +489,20 @@ ServerEvalPassResult buildServerEvalPass(List<MainlineStep> steps) {
       continue;
     }
 
+    final prevWinLoss = i > 0 ? reviews[steps[i - 1].path]?.winLoss : null;
     final review = gradeMove(
       ply: step.ply,
       path: step.path,
       san: step.branch.sanMove.san,
+      move: step.branch.sanMove.move,
       beforePosition: step.beforePosition,
       afterPosition: step.afterPosition,
       afterReplyPosition: i + 1 < steps.length ? steps[i + 1].afterPosition : null,
+      afterRecapturePosition: i + 2 < steps.length ? steps[i + 2].afterPosition : null,
       mover: step.mover,
       evalBefore: evalBefore,
       evalAfter: evalAfter,
+      prevOpponentWinLoss: prevWinLoss,
       bestMove: evalBefore.bestMove,
     );
 

@@ -316,18 +316,24 @@ class GameReviewController(final AnalysisOptions options) extends Notifier<GameR
       final secondBest = localBefore?.secondary;
       final bestMove = localBefore?.bestMove ?? evalBefore.bestMove;
 
+      final prevWinLoss = stepIdx > 0 ? reviewsByPath[steps[stepIdx - 1].path]?.winLoss : null;
       reviewsByPath[step.path] = gradeMove(
         ply: step.ply,
         path: step.path,
         san: step.branch.sanMove.san,
+        move: step.branch.sanMove.move,
         beforePosition: step.beforePosition,
         afterPosition: step.afterPosition,
         afterReplyPosition: stepIdx + 1 < steps.length ? steps[stepIdx + 1].afterPosition : null,
+        afterRecapturePosition: stepIdx + 2 < steps.length
+            ? steps[stepIdx + 2].afterPosition
+            : null,
         mover: step.mover,
         evalBefore: evalBefore,
         evalAfter: evalAfter,
         bestEvalForOnlyGood: localBefore?.primary,
         secondBestEvalBefore: secondBest,
+        prevOpponentWinLoss: prevWinLoss,
         bestMove: bestMove,
       );
     }

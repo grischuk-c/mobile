@@ -74,6 +74,65 @@ void main() {
         classifyMove(winLoss: 20.1, playedBest: false, onlyGood: false, sacrificed: false),
         MoveQuality.blunder,
       );
+      expect(
+        classifyMove(
+          winLoss: 15.0,
+          playedBest: false,
+          onlyGood: false,
+          sacrificed: false,
+          isMiss: true,
+        ),
+        MoveQuality.miss,
+      );
+    });
+  });
+
+  group('isOfferedPieceSacrifice', () {
+    test('detects bishop sacrifice on h7 (even if declined) and excludes equal trades', () {
+      final before = Chess.fromSetup(Setup.parseFen('rnbq1rk1/pppp1ppp/4pn2/8/1bPP4/3B1N2/PP3PPP/RNBQK2R w KQ - 0 1'));
+      final sacMove = Move.parse('d3h7')!;
+      final after = before.play(sacMove);
+
+      expect(
+        isOfferedPieceSacrifice(
+          beforePosition: before,
+          afterPosition: after,
+          move: sacMove,
+          mover: .white,
+        ),
+        isTrue,
+      );
+
+      // Equal trade (Bxc6) is not a sacrifice.
+      final tradeBefore = Chess.fromSetup(
+        Setup.parseFen('r1bqkbnr/pppp1ppp/2n5/1B2p3/4P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 0 1'),
+      );
+      final tradeMove = Move.parse('b5c6')!;
+      final tradeAfter = tradeBefore.play(tradeMove);
+      expect(
+        isOfferedPieceSacrifice(
+          beforePosition: tradeBefore,
+          afterPosition: tradeAfter,
+          move: tradeMove,
+          mover: .white,
+        ),
+        isFalse,
+      );
+    });
+
+    test('never flags a king move like Kf8 as an offered sacrifice', () {
+      final before = Chess.fromSetup(Setup.parseFen('4r1k1/5p2/6p1/7P/8/8/PP6/6RK b - - 0 1'));
+      final kf8 = Move.parse('g8f8')!;
+      final after = before.play(kf8);
+      expect(
+        isOfferedPieceSacrifice(
+          beforePosition: before,
+          afterPosition: after,
+          move: kf8,
+          mover: .black,
+        ),
+        isFalse,
+      );
     });
   });
 
@@ -136,6 +195,36 @@ void main() {
           mover: .white,
         ),
         isTrue,
+      );
+    });
+
+    test('does not treat a 1-pawn drop or recaptured pawn trade as a sacrifice', () {
+      // Black is already down 1 pawn (diffBefore = -1), plays Kf8, White takes pawn hxg6
+      // (mid-trade diff = -2), Black recaptures fxg6 (net diff = -1).
+      final before = Chess.fromSetup(Setup.parseFen('4r1k1/5p2/6p1/7P/8/8/PP6/6RK b - - 0 1'));
+      final after = before.play(Move.parse('g8f8')!);
+      final reply = after.play(Move.parse('h5g6')!);
+      final recapture = reply.play(Move.parse('f7g6')!);
+
+      expect(
+        isMaterialSacrifice(
+          beforePosition: before,
+          afterPosition: after,
+          afterReplyPosition: reply,
+          afterRecapturePosition: recapture,
+          mover: .black,
+        ),
+        isFalse,
+      );
+      // Even without recapture, dropping only 1 pawn (-1 -> -2) is not a sacrifice.
+      expect(
+        isMaterialSacrifice(
+          beforePosition: before,
+          afterPosition: after,
+          afterReplyPosition: reply,
+          mover: .black,
+        ),
+        isFalse,
       );
     });
   });
