@@ -20,6 +20,12 @@ import 'package:multistockfish/multistockfish.dart';
 
 final _logger = Logger('GameReviewController');
 
+/// Minimum selectable search depth for local Stockfish 19 game review.
+const kGameReviewMinDepth = 8;
+
+/// Maximum selectable search depth for local Stockfish 19 game review.
+const kGameReviewMaxDepth = 20;
+
 /// Default search depth for the local Stockfish 19 pass in game review.
 ///
 /// Mirrors chess-assistant's minimum depth of 14 in release builds so evaluations stay stable.
@@ -36,6 +42,7 @@ class GameReviewState {
     this.summary,
     this.reviewedCount = 0,
     this.totalCount = 0,
+    this.depth = kGameReviewDepth,
     this.isFullLocalFallback = false,
     this.errorMessage,
   });
@@ -46,6 +53,7 @@ class GameReviewState {
   final GameReviewSummary? summary;
   final int reviewedCount;
   final int totalCount;
+  final int depth;
   final bool isFullLocalFallback;
   final String? errorMessage;
 
@@ -58,6 +66,7 @@ class GameReviewState {
     GameReviewSummary? summary,
     int? reviewedCount,
     int? totalCount,
+    int? depth,
     bool? isFullLocalFallback,
     String? errorMessage,
     bool clearSummary = false,
@@ -68,6 +77,7 @@ class GameReviewState {
       summary: clearSummary ? null : (summary ?? this.summary),
       reviewedCount: reviewedCount ?? this.reviewedCount,
       totalCount: totalCount ?? this.totalCount,
+      depth: depth ?? this.depth,
       isFullLocalFallback: isFullLocalFallback ?? this.isFullLocalFallback,
       errorMessage: clearError ? null : (errorMessage ?? this.errorMessage),
     );
@@ -103,6 +113,14 @@ class GameReviewController(final AnalysisOptions options) extends Notifier<GameR
     return GameReviewState.initial;
   }
 
+  /// Updates the search depth used for future local Stockfish 19 review runs.
+  void setDepth(int depth) {
+    if (state.isRunning) return;
+    final clamped = depth.clamp(kGameReviewMinDepth, kGameReviewMaxDepth);
+    if (clamped == state.depth) return;
+    state = state.copyWith(depth: clamped);
+  }
+
   /// Runs the hybrid game review for the current analysis game.
   ///
   /// Pass 1 immediately classifies every mainline move from Lichess server evaluations when
@@ -110,8 +128,10 @@ class GameReviewController(final AnalysisOptions options) extends Notifier<GameR
   /// Pass 2 runs on-device Stockfish 19 (`multiPv: 2`) only on `Best` candidates (to upgrade
   /// qualifying moves to `Great`) and any positions missing a server evaluation.
   /// When no server evaluations exist, falls back to local Stockfish 19 across the entire game.
-  Future<void> runReview({int depth = kGameReviewDepth}) async {
+  Future<void> runReview({int? depth}) async {
     if (state.isRunning) return;
+
+    final targetDepth = (depth ?? state.depth).clamp(kGameReviewMinDepth, kGameReviewMaxDepth);
 
     final analysisState = ref.read(analysisControllerProvider(options)).value;
     if (analysisState == null || !analysisState.isComputerAnalysisAllowed) return;
@@ -152,6 +172,7 @@ class GameReviewController(final AnalysisOptions options) extends Notifier<GameR
           : null,
       reviewedCount: 0,
       totalCount: orderedPositions.length,
+      depth: targetDepth,
       isFullLocalFallback: !pass1.hasServerEvals,
     );
 
@@ -186,7 +207,7 @@ class GameReviewController(final AnalysisOptions options) extends Notifier<GameR
           engine: engine,
           position: position,
           variant: analysisState.variant,
-          depth: depth,
+          depth: targetDepth,
           threads: evalPrefs.numEngineCores,
           multiPv: needsMultiPv2 ? 2 : 1,
           gameToken: reviewGameToken,
@@ -253,7 +274,7 @@ class GameReviewController(final AnalysisOptions options) extends Notifier<GameR
     _cancelled = true;
     _activeSearch?.stop();
     _activeSearch = null;
-    state = GameReviewState.initial;
+    state = GameReviewState(depth: state.depth);
   }
 
   void _recomputeAffectedMoves({

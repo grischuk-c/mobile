@@ -144,6 +144,35 @@ class const GameReviewCard({required final AnalysisOptions options, super.key})
                     ],
                   ],
                 ),
+                const SizedBox(height: 8.0),
+                Row(
+                  children: [
+                    Text(
+                      'Depth',
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(color: subtleColor),
+                    ),
+                    Expanded(
+                      child: Slider(
+                        value: reviewState.depth.toDouble(),
+                        min: kGameReviewMinDepth.toDouble(),
+                        max: kGameReviewMaxDepth.toDouble(),
+                        divisions: kGameReviewMaxDepth - kGameReviewMinDepth,
+                        label: '${reviewState.depth}',
+                        onChanged: reviewState.isRunning
+                            ? null
+                            : (value) => notifier.setDepth(value.round()),
+                      ),
+                    ),
+                    SizedBox(
+                      width: 28,
+                      child: Text(
+                        '${reviewState.depth}',
+                        textAlign: .end,
+                        style: Theme.of(context).textTheme.bodyMedium?.copyWith(fontWeight: .bold),
+                      ),
+                    ),
+                  ],
+                ),
                 if (reviewState.isRunning) ...[
                   const SizedBox(height: 10.0),
                   LinearProgressIndicator(value: reviewState.progress),
