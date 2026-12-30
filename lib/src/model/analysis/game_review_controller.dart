@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:dartchess/dartchess.dart';
 import 'package:fast_immutable_collections/fast_immutable_collections.dart';
@@ -96,10 +97,16 @@ final gameReviewControllerProvider = NotifierProvider.autoDispose
     );
 
 class _PositionEvalResult {
-  const _PositionEvalResult({required this.primary, this.secondary, this.bestMove});
+  const _PositionEvalResult({
+    required this.primary,
+    this.secondary,
+    this.lines = const [],
+    this.bestMove,
+  });
 
   final ExternalEval primary;
   final ExternalEval? secondary;
+  final List<ExternalEval> lines;
   final String? bestMove;
 }
 
@@ -129,8 +136,8 @@ class GameReviewController(final AnalysisOptions options) extends Notifier<GameR
   ///
   /// Pass 1 immediately classifies every mainline move from Lichess server evaluations when
   /// available (`Brilliant`, `Best`, `Excellent`, `Good`, `Inaccuracy`, `Mistake`, `Blunder`).
-  /// Pass 2 runs on-device Stockfish 19 (`multiPv: 2`) only on `Best` candidates (to upgrade
-  /// qualifying moves to `Great`) and any positions missing a server evaluation.
+  /// Pass 2 runs on-device Stockfish 19 (`max(2, numEvalLines)`) only on `Best`/`Excellent`
+  /// candidates (to upgrade qualifying moves to `Great`) and any positions missing a server eval.
   /// When no server evaluations exist, falls back to local Stockfish 19 across the entire game.
   Future<void> runReview({int? depth}) async {
     if (state.isRunning) return;
@@ -203,6 +210,7 @@ class GameReviewController(final AnalysisOptions options) extends Notifier<GameR
     if (orderedPositions.isEmpty) return;
 
     final evalPrefs = ref.read(engineEvaluationPreferencesProvider);
+    final targetMultiPv = math.max(2, evalPrefs.numEvalLines);
     final spec = await _resolveSpec(analysisState.variant, steps.first.beforePosition);
     if (!ref.mounted || _cancelled) return;
 
@@ -236,7 +244,7 @@ class GameReviewController(final AnalysisOptions options) extends Notifier<GameR
           variant: analysisState.variant,
           depth: targetDepth,
           threads: evalPrefs.numEngineCores,
-          multiPv: needsMultiPv2 ? 2 : 1,
+          multiPv: needsMultiPv2 ? targetMultiPv : 1,
           gameToken: reviewGameToken,
         );
         if (!ref.mounted || _cancelled) break;
@@ -308,34 +316,51 @@ class GameReviewController(final AnalysisOptions options) extends Notifier<GameR
     state = GameReviewState(depth: state.depth);
   }
 
-  /// Counts contiguous opening moves from move 1 using Lichess's bundled offline databases
-  /// (`assets/maia/book-high.bin` and `assets/chess_openings.db`).
+  static String _normalizeStandardUci(SanMove sanMove) {
+    final uci = sanMove.move.uci;
+    if (!sanMove.isCastles) return uci;
+    return switch (uci) {
+      'e1h1' => 'e1g1',
+      'e1a1' => 'e1c1',
+      'e8h8' => 'e8g8',
+      'e8a8' => 'e8c8',
+      _ => uci,
+    };
+  }
+
+  /// Counts contiguous opening moves from move 1 using all move-order prefixes from Lichess's
+  /// bundled `chess_openings.db` (matching Chess-Review's offline book) plus `book-high.bin`.
   Future<int> _countContiguousBookMoves(Variant variant, List<MainlineStep> steps) async {
     if (!kOpeningAllowedVariants.contains(variant) || steps.isEmpty) return 0;
     if (steps.first.beforePosition != Chess.initial) return 0;
 
     final openingService = ref.read(openingServiceProvider);
+    Set<String> uciPrefixes = const {};
+    try {
+      uciPrefixes = await openingService.loadUciPrefixes();
+    } catch (e, st) {
+      _logger.fine('Opening prefix DB load failed', e, st);
+    }
+
     final polyglotBook = variant == .standard
         ? await ref.read(maiaBookServiceProvider).bookFor(MaiaRating.maia1900)
         : null;
 
+    final uciLine = StringBuffer();
     int count = 0;
-    for (final step in steps) {
+    for (int i = 0; i < steps.length; i++) {
       if (!ref.mounted || _cancelled) break;
+      final step = steps[i];
+      if (i > 0) uciLine.write(' ');
+      uciLine.write(_normalizeStandardUci(step.branch.sanMove));
 
+      final inPrefixes = uciPrefixes.contains(uciLine.toString());
       final playedUci = step.branch.sanMove.move.uci;
       final inPolyglot =
+          !inPrefixes &&
           polyglotBook != null &&
           polyglotBook.movesFor(step.beforePosition).any((m) => m.uci == playedUci);
-      bool inOpeningsDb = false;
-      if (!inPolyglot) {
-        try {
-          inOpeningsDb = await openingService.fetchFromFen(step.afterPosition.fen) != null;
-        } catch (e, st) {
-          _logger.fine('Opening DB lookup failed', e, st);
-        }
-      }
-      if (!inPolyglot && !inOpeningsDb) break;
+      if (!inPrefixes && !inPolyglot) break;
       count++;
     }
     return count;
@@ -380,15 +405,36 @@ class GameReviewController(final AnalysisOptions options) extends Notifier<GameR
 
       if (evalBefore == null || evalAfter == null) continue;
 
-      final secondBest = localBefore?.secondary;
+      final playedUci = step.branch.sanMove.move.uci;
+      final localLines = localBefore?.lines ?? const <ExternalEval>[];
+      // If the played move appeared in any returned MultiPV line, use that line's score directly
+      // to eliminate horizon mismatch (matching Chess-Review).
+      ExternalEval? playedEvalOverride;
+      ExternalEval? altBestEval;
+      double? altBestWin;
+      for (final line in localLines) {
+        if (line.bestMove == playedUci) {
+          playedEvalOverride ??= line;
+        } else {
+          final w = evalWinPctForSide(line, step.mover);
+          if (altBestWin == null || w > altBestWin) {
+            altBestWin = w;
+            altBestEval = line;
+          }
+        }
+      }
+
+      final secondBest = localBefore != null ? altBestEval : null;
       final bestMove = localBefore?.bestMove ?? evalBefore.bestMove;
 
-      final prevWinLoss = stepIdx > 0 ? reviewsByPath[steps[stepIdx - 1].path]?.winLoss : null;
+      final prevReview = stepIdx > 0 ? reviewsByPath[steps[stepIdx - 1].path] : null;
       reviewsByPath[step.path] = gradeMove(
         ply: step.ply,
         path: step.path,
         san: step.branch.sanMove.san,
         move: step.branch.sanMove.move,
+        previousMove: stepIdx > 0 ? steps[stepIdx - 1].branch.sanMove.move : null,
+        previousPosition: stepIdx > 0 ? steps[stepIdx - 1].beforePosition : null,
         beforePosition: step.beforePosition,
         afterPosition: step.afterPosition,
         afterReplyPosition: stepIdx + 1 < steps.length ? steps[stepIdx + 1].afterPosition : null,
@@ -401,9 +447,11 @@ class GameReviewController(final AnalysisOptions options) extends Notifier<GameR
         mover: step.mover,
         evalBefore: evalBefore,
         evalAfter: evalAfter,
+        playedEvalOverride: playedEvalOverride,
         bestEvalForOnlyGood: localBefore?.primary,
         secondBestEvalBefore: secondBest,
-        prevOpponentWinLoss: prevWinLoss,
+        prevOpponentWinBefore: prevReview?.winBefore,
+        prevOpponentWinLoss: prevReview?.winLoss,
         bestMove: bestMove,
       );
     }
@@ -460,14 +508,16 @@ class GameReviewController(final AnalysisOptions options) extends Notifier<GameR
       if (pv1 == null) return null;
 
       final whiteSign = position.turn == .white ? 1 : -1;
-      final primary = _uciInfoToWhiteEval(pv1, whiteSign);
-      final pv2 = bestByPv[2];
-      final secondary = pv2 != null ? _uciInfoToWhiteEval(pv2, whiteSign) : null;
+      final pvKeys = bestByPv.keys.toList()..sort();
+      final lines = [for (final k in pvKeys) _uciInfoToWhiteEval(bestByPv[k]!, whiteSign)];
+      final primary = lines.first;
+      final secondary = lines.length > 1 ? lines[1] : null;
 
       return _PositionEvalResult(
         primary: primary,
         secondary: secondary,
-        bestMove: bestMove ?? pv1.pv.firstOrNull,
+        lines: lines,
+        bestMove: bestMove,
       );
     } finally {
       await sub.cancel();

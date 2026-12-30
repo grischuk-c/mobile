@@ -7,7 +7,7 @@ import 'package:lichess_mobile/src/model/common/node.dart';
 import 'package:lichess_mobile/src/model/common/uci.dart';
 import 'package:meta/meta.dart';
 
-/// Move quality grades modeled after Chess.com / chess-assistant move classification.
+/// Move quality grades combining Chess.com categories with Chess-Review classification heuristics.
 enum MoveQuality(final String label, final String symbol) {
   brilliant('Brilliant', '!!'),
   great('Great', '!'),
@@ -23,14 +23,15 @@ enum MoveQuality(final String label, final String symbol) {
 
 /// Converts a centipawn/mate evaluation from a player's POV into a win percentage in `[0, 100]`.
 ///
-/// Mirrors `evalToWinPct` from chess-assistant:
-/// `50 + 50 * (2 / (1 + exp(-0.00368208 * cp)) - 1)`.
+/// Mirrors `Score::win_pct` from Chess-Review (Lichess logistic curve, `cp` clamped to ±4000).
 double evalToWinPct(int? cp, int? mate) {
   if (mate != null) {
-    return mate > 0 ? 100.0 : 0.0;
+    final pseudoCp = mate > 0 ? 10000 - mate : (mate < 0 ? -10000 - mate : -10000);
+    final clamped = pseudoCp.clamp(-4000, 4000).toDouble();
+    return (50.0 + 50.0 * (2.0 / (1.0 + math.exp(-0.00368208 * clamped)) - 1.0)).clamp(0.0, 100.0);
   }
-  final score = (cp ?? 0).toDouble();
-  final w = 50.0 + 50.0 * (2.0 / (1.0 + math.exp(-0.00368208 * score)) - 1.0);
+  final clamped = (cp ?? 0).clamp(-4000, 4000).toDouble();
+  final w = 50.0 + 50.0 * (2.0 / (1.0 + math.exp(-0.00368208 * clamped)) - 1.0);
   return w.clamp(0.0, 100.0);
 }
 
@@ -43,8 +44,6 @@ double evalWinPctForSide(Eval eval, Side side) {
 }
 
 /// Converts [eval] into pawns from [side]'s point of view for threshold comparisons.
-///
-/// Mate scores map to a large finite magnitude so mate vs non-mate comparisons stay monotonic.
 double evalPawnsForSide(Eval eval, Side side) {
   final sign = side == .white ? 1.0 : -1.0;
   if (eval.mate case final mate?) {
@@ -53,17 +52,16 @@ double evalPawnsForSide(Eval eval, Side side) {
   return ((eval.cp ?? 0) / 100.0) * sign;
 }
 
-/// Computes chess.com-style per-move accuracy in `[0, 100]` from win percentages before and after.
+/// Computes per-move accuracy in `[0, 100]` from win percentages before and after.
 ///
-/// Mirrors `moveAccuracy` from chess-assistant:
-/// `103.1668 * exp(-0.04354 * winLoss) - 3.1669`.
+/// Mirrors `move_accuracy` from Chess-Review (Lichess formula with `+1.0` offset).
 double moveAccuracy(double winBefore, double winAfter) {
-  final winLoss = math.max(0.0, winBefore - winAfter);
-  final acc = 103.1668 * math.exp(-0.04354 * winLoss) - 3.1669;
-  return acc.clamp(0.0, 100.0);
+  final diff = math.max(0.0, winBefore - winAfter);
+  final raw = 103.1668100711649 * math.exp(-0.04354415386753951 * diff) - 3.166924740191411;
+  return (raw + 1.0).clamp(0.0, 100.0);
 }
 
-/// Standard piece value used for material and sacrifice checks.
+/// Standard piece value used for material, SEE, and sacrifice checks.
 int roleValue(Role role) => switch (role) {
   .pawn => 1,
   .knight => 3,
@@ -87,60 +85,187 @@ int sideMaterial(Position position, Side side) {
 int legalMoveCount(Position position) =>
     position.legalMoves.values.fold(0, (count, to) => count + to.size);
 
-/// Returns all pieces of [side] attacking [target] in [board].
-List<Piece> _attackersOf(Board board, Square target, Side side) {
-  final result = <Piece>[];
-  for (final sq in board.bySide(side).squares) {
-    final piece = board.pieceAt(sq);
-    if (piece == null) continue;
-    if (attacks(piece, sq, board.occupied).has(target)) {
-      result.add(piece);
+/// Iterates all legal moves in [position] as [NormalMove] instances.
+Iterable<NormalMove> _allLegalNormalMoves(Position position) sync* {
+  for (final entry in position.legalMoves.entries) {
+    final from = entry.key;
+    for (final to in entry.value.squares) {
+      final piece = position.board.pieceAt(from);
+      if (piece?.role == .pawn && (to.rank == Rank.first || to.rank == Rank.eighth)) {
+        yield NormalMove(from: from, to: to, promotion: .queen);
+      } else {
+        yield NormalMove(from: from, to: to);
+      }
     }
   }
-  return result;
 }
 
-/// Whether [move] puts the moved minor/major piece genuinely en prise (Chess.com-style sacrifice).
+/// Returns the least valuable piece in [attackers] on [board].
+(Square, Role)? _leastValuableAttacker(Board board, SquareSet attackers) {
+  for (final role in const [
+    Role.pawn,
+    Role.knight,
+    Role.bishop,
+    Role.rook,
+    Role.queen,
+    Role.king,
+  ]) {
+    final match = attackers.intersect(board.piecesOf(Side.white, role)).union(
+      attackers.intersect(board.piecesOf(Side.black, role)),
+    );
+    final sq = match.squares.firstOrNull;
+    if (sq != null) return (sq, role);
+  }
+  return null;
+}
+
+/// Static exchange evaluation: material [attacker] wins by starting a capture sequence on [target].
 ///
-/// Works for both accepted and declined sacrifices without waiting for future plies:
-/// - The moved piece must be N, B, R, or Q (never king or pawn).
-/// - Net value risked (`movedValue - capturedValue`) must be at least 2 points (so equal trades
-///   like `Bxc6` or `Qxd5` are excluded).
-/// - Either the destination square is undefended while attacked by the opponent, or it is attacked
-///   by a non-king opponent piece worth at least 2 points less than the moved piece.
-bool isOfferedPieceSacrifice({
-  required Position beforePosition,
-  required Position afterPosition,
-  required Move? move,
-  required Side mover,
-}) {
+/// Mirrors `see` from Chess-Review (`>= 0` means break-even or better; `0` if not attacked).
+int staticExchangeEval(Board board, Square target, Side attacker) {
+  final targetPiece = board.pieceAt(target);
+  if (targetPiece == null) return 0;
+
+  SquareSet occupied = board.occupied;
+  final gains = <int>[];
+  Side side = attacker;
+  int onSquareValue = roleValue(targetPiece.role);
+
+  while (gains.length <= 32) {
+    final attackers = board
+        .attacksTo(target, side, occupied: occupied)
+        .intersect(occupied)
+        .intersect(board.bySide(side));
+    final lva = _leastValuableAttacker(board, attackers);
+    if (lva == null) break;
+    final (from, role) = lva;
+
+    // A king cannot capture onto a square defended by the opponent.
+    if (role == .king) {
+      final afterKing = occupied.diff(SquareSet.fromSquare(from));
+      final defenders = board
+          .attacksTo(target, side.opposite, occupied: afterKing)
+          .intersect(afterKing)
+          .intersect(board.bySide(side.opposite));
+      if (defenders.isNotEmpty) break;
+    }
+
+    final prev = gains.isEmpty ? 0 : gains.last;
+    gains.add(onSquareValue - prev);
+    onSquareValue = roleValue(role);
+    occupied = occupied.diff(SquareSet.fromSquare(from));
+    side = side.opposite;
+  }
+
+  if (gains.isEmpty) return 0;
+  for (int d = gains.length - 1; d >= 1; d--) {
+    gains[d - 1] = -math.max(-gains[d - 1], gains[d]);
+  }
+  return math.max(0, gains.first);
+}
+
+/// A piece of one side that the opponent can capture profitably according to SEE.
+@immutable
+class HangingPiece {
+  const HangingPiece({required this.square, required this.role, required this.gain});
+
+  final Square square;
+  final Role role;
+  final int gain;
+}
+
+/// Returns all non-king pieces of [victim] that the opponent can win material on via SEE.
+List<HangingPiece> hangingPieces(Board board, Side victim) {
+  final out = <HangingPiece>[];
+  final enemy = victim.opposite;
+  for (final sq in board.bySide(victim).squares) {
+    final piece = board.pieceAt(sq);
+    if (piece == null || piece.role == .king) continue;
+    final gain = staticExchangeEval(board, sq, enemy);
+    if (gain > 0) {
+      out.add(HangingPiece(square: sq, role: piece.role, gain: gain));
+    }
+  }
+  out.sort((a, b) => b.gain.compareTo(a.gain));
+  return out;
+}
+
+/// Whether [move] captures material in [before] (wins >= 2 pts by SEE, or takes an undefended
+/// minor/major piece).
+bool isMaterialWinCapture(Position before, Move? move) {
   if (move is! NormalMove) return false;
-  final movedPiece = afterPosition.board.pieceAt(move.to);
-  if (movedPiece == null || movedPiece.color != mover) return false;
-  final movedValue = roleValue(movedPiece.role);
-  if (movedValue < 3) return false;
+  final captured = before.board.pieceAt(move.to);
+  if (captured == null) return false;
+  final after = before.playUnchecked(move);
+  final back = staticExchangeEval(after.board, move.to, before.turn.opposite);
+  final capValue = roleValue(captured.role);
+  return capValue - back >= 2 || (back == 0 && captured.role != .pawn);
+}
 
-  final capturedPiece = beforePosition.board.pieceAt(move.to);
-  final capturedValue = capturedPiece != null ? roleValue(capturedPiece.role) : 0;
-  if (movedValue - capturedValue < 2) return false;
-
-  final enemyAttackers = _attackersOf(afterPosition.board, move.to, mover.opposite);
-  if (enemyAttackers.isEmpty) return false;
-
-  final defenders = _attackersOf(afterPosition.board, move.to, mover);
-  if (defenders.isEmpty) return true;
-
-  for (final attacker in enemyAttackers) {
-    if (attacker.role == .king) continue;
-    if (movedValue - roleValue(attacker.role) >= 2) return true;
+bool _couldSavePiece(Position before, Square sq) {
+  final mover = before.turn;
+  for (final mv in _allLegalNormalMoves(before)) {
+    if (mv.from != sq) continue;
+    final after = before.playUnchecked(mv);
+    if (staticExchangeEval(after.board, mv.to, mover.opposite) == 0) {
+      return true;
+    }
   }
   return false;
 }
 
-/// Classifies a move based on win-% loss and tactical/material flags.
+bool _isCaptureMove(Position before, Move? move) {
+  if (move is! NormalMove) return false;
+  if (before.board.pieceAt(move.to) != null) return true;
+  final moved = before.board.pieceAt(move.from);
+  return moved?.role == .pawn && move.to == before.epSquare;
+}
+
+/// Returns true if [move] is a real material sacrifice (mirrors `is_sacrifice` from Chess-Review).
 ///
-/// Mirrors Chess.com's expected-points thresholds (matching `chess-assistant`) while also emitting
-/// [MoveQuality.miss] when failing to punish an opponent's mistake/blunder.
+/// Detects both freshly moved sacrificed pieces (`N/B/R/Q`) and newly attacked pieces left en
+/// prise when they could have been moved to safety.
+bool isOfferedPieceSacrifice({
+  required Position beforePosition,
+  required Position afterPosition,
+  required Move? move,
+  Position? previousPosition,
+  required Side mover,
+}) {
+  if (move is! NormalMove || move.promotion != null) return false;
+  final capturedPiece = beforePosition.board.pieceAt(move.to);
+  final capturedValue = capturedPiece != null ? roleValue(capturedPiece.role) : 0;
+
+  final hpBefore = hangingPieces(beforePosition.board, mover);
+  final hpPrev = previousPosition != null ? hangingPieces(previousPosition.board, mover) : null;
+  final legalCaptureTargets = <Square>{
+    for (final mv in _allLegalNormalMoves(afterPosition))
+      if (_isCaptureMove(afterPosition, mv)) mv.to,
+  };
+
+  for (final h in hangingPieces(afterPosition.board, mover)) {
+    if (h.role == .pawn || !legalCaptureTargets.contains(h.square)) continue;
+    if (h.gain - capturedValue < 2) continue;
+
+    HangingPiece? was;
+    for (final b in hpBefore) {
+      if (b.square == h.square) {
+        was = b;
+        break;
+      }
+    }
+    final fresh = h.square == move.to || was == null || h.gain > was.gain;
+    final newlyAttacked =
+        hpPrev == null || !hpPrev.any((x) => x.square == h.square && x.role == h.role);
+    final leftEnPrise = !fresh && newlyAttacked && _couldSavePiece(beforePosition, h.square);
+    if (fresh || leftEnPrise) return true;
+  }
+  return false;
+}
+
+/// Classifies a move based on win-% loss (`epl` in `[0, 1]`) and tactical/material flags.
+///
+/// Mirrors `classify_epl` from Chess-Review.
 MoveQuality classifyMove({
   required double winLoss,
   required bool playedBest,
@@ -148,9 +273,9 @@ MoveQuality classifyMove({
   required bool sacrificed,
   bool isMiss = false,
 }) {
-  if (playedBest && sacrificed) return .brilliant;
-  if (playedBest && onlyGood) return .great;
-  if (playedBest) return .best;
+  if ((playedBest || winLoss <= 2.0) && sacrificed) return .brilliant;
+  if ((playedBest || winLoss <= 0.5) && onlyGood) return .great;
+  if (playedBest || winLoss < 0.2) return .best;
   if (winLoss <= 2.0) return .excellent;
   if (winLoss <= 5.0) return .good;
   if (winLoss <= 10.0) return .inaccuracy;
@@ -162,9 +287,8 @@ MoveQuality classifyMove({
 /// Whether [evalBefore] is sufficiently better than [secondBestEvalBefore] to count as an
 /// "only good move" (the condition for [MoveQuality.great]).
 ///
-/// Uses a Chess.com-style win-% gap instead of raw centipawns: the 2nd-best move must lose at
-/// least 15% win chance, while excluding already-crushing positions (where the 2nd-best move is
-/// still clearly winning above 75%) and already-lost positions.
+/// Mirrors Chess-Review's `only_move`: win-% gap >= 12.0 while the played position is playable
+/// (`>= 30%`) and the alternative isn't already trivially winning (`<= 75%`).
 bool isOnlyGoodMove({
   required Eval evalBefore,
   required Eval? secondBestEvalBefore,
@@ -173,18 +297,13 @@ bool isOnlyGoodMove({
   if (secondBestEvalBefore == null) return false;
   final bestWin = evalWinPctForSide(evalBefore, mover);
   final secondWin = evalWinPctForSide(secondBestEvalBefore, mover);
-  return (bestWin - secondWin) >= 15.0 && bestWin >= 30.0 && secondWin <= 75.0;
+  return (bestWin - secondWin) >= 12.0 && bestWin >= 30.0 && secondWin <= 75.0;
 }
 
 /// Whether the move played from [beforePosition] to [afterPosition] sacrificed material.
 ///
-/// Checks the material balance after the player's own recapture ([afterRecapturePosition]) when
-/// available so ordinary trades (like `30... Kf8 31. hxg6 fxg6`) are not mistaken for sacrifices
-/// mid-exchange. Falls back to [afterReplyPosition], then [afterPosition].
-///
-/// Requires both ending down material (`diffAfter <= -2`) and actually dropping at least 2 points
-/// compared to [beforePosition] (`diffAfter - diffBefore <= -2`), so losing a single pawn while
-/// already down material is not flagged as a sacrifice.
+/// Checks material balance after recapture ([afterRecapturePosition]) when available so ordinary
+/// trades are not mistaken for sacrifices mid-exchange.
 bool isMaterialSacrifice({
   required Position beforePosition,
   required Position afterPosition,
@@ -197,6 +316,36 @@ bool isMaterialSacrifice({
   final checkPos = afterRecapturePosition ?? afterReplyPosition ?? afterPosition;
   final diffAfter = sideMaterial(checkPos, mover) - sideMaterial(checkPos, opponent);
   return diffAfter <= -2 && (diffAfter - diffBefore) <= -2;
+}
+
+/// Returns true when the opponent captured material on the reply ([afterReplyPosition]) but the
+/// mover won it back within the next 1–2 moves (e.g. `6... Nxe4 7. Nxe4 Qd4 8. O-O Qxe5`).
+bool _isTemporaryTacticRecovered({
+  required Position beforePosition,
+  required Position? afterReplyPosition,
+  required Position? afterRecapturePosition,
+  required Position? afterSecondRecapturePosition,
+  required Side mover,
+}) {
+  if (afterReplyPosition == null) return false;
+  final opponent = mover.opposite;
+  final diffBefore = sideMaterial(beforePosition, mover) - sideMaterial(beforePosition, opponent);
+  final diffAfterReply =
+      sideMaterial(afterReplyPosition, mover) - sideMaterial(afterReplyPosition, opponent);
+  if (diffAfterReply >= diffBefore) return false;
+
+  if (afterRecapturePosition != null) {
+    final diffAfterRecap =
+        sideMaterial(afterRecapturePosition, mover) - sideMaterial(afterRecapturePosition, opponent);
+    if (diffAfterRecap >= diffBefore) return true;
+  }
+  if (afterSecondRecapturePosition != null) {
+    final diffAfterSecond =
+        sideMaterial(afterSecondRecapturePosition, mover) -
+        sideMaterial(afterSecondRecapturePosition, opponent);
+    if (diffAfterSecond >= diffBefore) return true;
+  }
+  return false;
 }
 
 /// One reviewed mainline move.
@@ -229,43 +378,14 @@ class MoveReview {
   final bool checkedSecondBest;
 }
 
-/// Returns true when the opponent captured material on the reply ([afterReplyPosition]) but the
-/// mover won it back within the next 1–2 moves ([afterRecapturePosition] or
-/// [afterSecondRecapturePosition]) — e.g. `6... Nxe4 7. Nxe4 Qd4 8. O-O Qxe5`.
-bool _isTemporaryTacticRecovered({
-  required Position beforePosition,
-  required Position? afterReplyPosition,
-  required Position? afterRecapturePosition,
-  required Position? afterSecondRecapturePosition,
-  required Side mover,
-}) {
-  if (afterReplyPosition == null) return false;
-  final opponent = mover.opposite;
-  final diffBefore = sideMaterial(beforePosition, mover) - sideMaterial(beforePosition, opponent);
-  final diffAfterReply =
-      sideMaterial(afterReplyPosition, mover) - sideMaterial(afterReplyPosition, opponent);
-  if (diffAfterReply >= diffBefore) return false;
-
-  if (afterRecapturePosition != null) {
-    final diffAfterRecap =
-        sideMaterial(afterRecapturePosition, mover) - sideMaterial(afterRecapturePosition, opponent);
-    if (diffAfterRecap >= diffBefore) return true;
-  }
-  if (afterSecondRecapturePosition != null) {
-    final diffAfterSecond =
-        sideMaterial(afterSecondRecapturePosition, mover) -
-        sideMaterial(afterSecondRecapturePosition, opponent);
-    if (diffAfterSecond >= diffBefore) return true;
-  }
-  return false;
-}
-
-/// Grades a single move from its before/after positions and evaluations.
+/// Grades a single move using Chess-Review's classification pipeline.
 MoveReview gradeMove({
   required int ply,
   required UciPath path,
   required String san,
   Move? move,
+  Move? previousMove,
+  Position? previousPosition,
   required Position beforePosition,
   required Position afterPosition,
   Position? afterReplyPosition,
@@ -274,35 +394,34 @@ MoveReview gradeMove({
   required Side mover,
   required Eval evalBefore,
   required Eval evalAfter,
+  Eval? playedEvalOverride,
   Eval? bestEvalForOnlyGood,
   Eval? secondBestEvalBefore,
+  double? prevOpponentWinBefore,
   double? prevOpponentWinLoss,
   String? bestMove,
 }) {
+  final effectiveBestEval = bestEvalForOnlyGood ?? evalBefore;
+  final effectiveAfterEval = afterPosition.isCheckmate
+      ? ExternalEval(cp: null, mate: afterPosition.turn == .white ? -1 : 1)
+      : (playedEvalOverride ?? evalAfter);
+
   final winBefore = evalWinPctForSide(evalBefore, mover);
-  final winAfter = evalWinPctForSide(evalAfter, mover);
   final matchedEngineBest = move != null && bestMove != null && move.uci == bestMove;
-  // When the player literally chose the engine's #1 move, treat win loss as 0 so depth-to-depth
-  // horizon noise between consecutive searches doesn't downgrade Best/Great moves or accuracy.
+  final winAfter = matchedEngineBest ? winBefore : evalWinPctForSide(effectiveAfterEval, mover);
   final winLoss = matchedEngineBest ? 0.0 : math.max(0.0, winBefore - winAfter);
 
-  final legalCount = legalMoveCount(beforePosition);
-  final isForced = legalCount <= 1;
+  final isForced = legalMoveCount(beforePosition) <= 1;
+  final playedBest = bestMove != null ? matchedEngineBest : winLoss < 0.2;
 
-  // Matches Chess.com's Classification V2 table: Best requires playing the engine's #1 move
-  // (or ~0% win loss when no bestMove UCI is available), while 0.01%–2.0% loss is Excellent.
-  final playedBest = bestMove != null ? matchedEngineBest : winLoss <= 0.05;
-  final onlyGood =
-      !isForced &&
-      isOnlyGoodMove(
-        evalBefore: bestEvalForOnlyGood ?? evalBefore,
-        secondBestEvalBefore: secondBestEvalBefore,
-        mover: mover,
-      );
-  // Chess.com-style Brilliant: a sound, non-forced sacrifice that keeps the mover playable/winning,
-  // isn't played when already overwhelmingly winning, and isn't merely a temporary fork/trade that
-  // wins the material straight back.
-  final eligibleForBrilliant = !isForced && winAfter >= 35.0 && winBefore <= 92.0;
+  // Check if the played move delivers a forced mate (mating sacrifices always qualify for Brilliant).
+  final playedMate = effectiveAfterEval.mate;
+  final isMating = playedMate != null && (mover == .white ? playedMate > 0 : playedMate < 0);
+  final altWin = secondBestEvalBefore != null
+      ? evalWinPctForSide(secondBestEvalBefore, mover)
+      : null;
+  final winningAnyway = !isMating && altWin != null && altWin >= 97.0;
+
   final recoveredSoon = _isTemporaryTacticRecovered(
     beforePosition: beforePosition,
     afterReplyPosition: afterReplyPosition,
@@ -310,27 +429,70 @@ MoveReview gradeMove({
     afterSecondRecapturePosition: afterSecondRecapturePosition,
     mover: mover,
   );
-  final offeredSacrifice =
-      eligibleForBrilliant &&
+  final sacrificed =
+      !isForced &&
       !recoveredSoon &&
-      isOfferedPieceSacrifice(
-        beforePosition: beforePosition,
-        afterPosition: afterPosition,
-        move: move,
+      winLoss <= 2.0 &&
+      winAfter >= 45.0 &&
+      !winningAnyway &&
+      (isOfferedPieceSacrifice(
+            beforePosition: beforePosition,
+            afterPosition: afterPosition,
+            previousPosition: previousPosition,
+            move: move,
+            mover: mover,
+          ) ||
+          isMaterialSacrifice(
+            beforePosition: beforePosition,
+            afterPosition: afterPosition,
+            afterReplyPosition: afterReplyPosition,
+            afterRecapturePosition: afterRecapturePosition,
+            mover: mover,
+          ));
+
+  // Chess-Review obvious-move filter for Great (!): skip recaptures, escaping a hanging piece,
+  // winning captures, and mate-in-1.
+  final isRecapture =
+      previousMove != null &&
+      move != null &&
+      previousPosition != null &&
+      _isCaptureMove(previousPosition, previousMove) &&
+      previousMove.to == move.to &&
+      _isCaptureMove(beforePosition, move);
+  final isEscaping =
+      move is NormalMove &&
+      hangingPieces(beforePosition.board, mover).any(
+        (h) => h.square == move.from && roleValue(h.role) >= 3,
+      );
+  final isObvious =
+      isMaterialWinCapture(beforePosition, move) ||
+      isRecapture ||
+      afterPosition.isCheckmate ||
+      isEscaping;
+
+  final onlyGood =
+      !isForced &&
+      !isObvious &&
+      (playedBest || winLoss <= 0.5) &&
+      isOnlyGoodMove(
+        evalBefore: effectiveBestEval,
+        secondBestEvalBefore: secondBestEvalBefore,
         mover: mover,
       );
-  final acceptedSacrifice =
-      eligibleForBrilliant &&
-      !recoveredSoon &&
-      isMaterialSacrifice(
-        beforePosition: beforePosition,
-        afterPosition: afterPosition,
-        afterReplyPosition: afterReplyPosition,
-        afterRecapturePosition: afterRecapturePosition,
-        mover: mover,
-      );
-  final sacrificed = offeredSacrifice || acceptedSacrifice;
-  final isMiss = prevOpponentWinLoss != null && prevOpponentWinLoss >= 10.0 && winLoss >= 10.0;
+
+  // Chess-Review Miss: only upgrades Mistake/Blunder when failing to punish an opponent's error
+  // or missing a forced mate while still >= 50%.
+  final bestMate = evalBefore.mate;
+  final missedMate =
+      bestMate != null && (mover == .white ? bestMate > 0 : bestMate < 0) && winAfter >= 50.0;
+  final oppBeforeErr = prevOpponentWinBefore != null ? 100.0 - prevOpponentWinBefore : null;
+  final missedPunish =
+      prevOpponentWinLoss != null &&
+      oppBeforeErr != null &&
+      prevOpponentWinLoss >= 10.0 &&
+      winAfter >= oppBeforeErr - 5.0 &&
+      (winBefore - oppBeforeErr) >= 10.0;
+  final isMiss = winLoss > 10.0 && (missedPunish || missedMate);
 
   final quality = classifyMove(
     winLoss: winLoss,
@@ -349,10 +511,40 @@ MoveReview gradeMove({
     winBefore: winBefore,
     winAfter: winAfter,
     winLoss: winLoss,
-    accuracy: matchedEngineBest ? 100.0 : moveAccuracy(winBefore, winAfter),
+    accuracy: matchedEngineBest || isForced ? 100.0 : moveAccuracy(winBefore, winAfter),
     bestMove: bestMove,
     checkedSecondBest: secondBestEvalBefore != null,
   );
+}
+
+double _stdDev(List<double> xs) {
+  if (xs.isEmpty) return 0.0;
+  final mean = xs.reduce((a, b) => a + b) / xs.length;
+  final variance = xs.fold<double>(0.0, (sum, x) => sum + (x - mean) * (x - mean)) / xs.length;
+  return math.sqrt(variance);
+}
+
+double _harmonicMean(List<double> xs) {
+  if (xs.isEmpty) return 0.0;
+  final invSum = xs.fold<double>(0.0, (sum, x) => sum + 1.0 / math.max(1.0, x));
+  return xs.length / invSum;
+}
+
+/// Computes Lichess / Chess-Review sliding-window volatility weights for a sequence of white win %.
+List<double> _volatilityWeights(List<double> whiteWins) {
+  if (whiteWins.isEmpty) return const [];
+  final n = whiteWins.length;
+  final window = (n ~/ 10).clamp(2, 8);
+  final clampedWindow = math.min(window, n);
+  final weights = <double>[];
+
+  for (int i = 0; i < math.max(0, clampedWindow - 2); i++) {
+    weights.add(_stdDev(whiteWins.sublist(0, clampedWindow)).clamp(0.5, 12.0));
+  }
+  for (int start = 0; start + clampedWindow <= n; start++) {
+    weights.add(_stdDev(whiteWins.sublist(start, start + clampedWindow)).clamp(0.5, 12.0));
+  }
+  return weights;
 }
 
 /// Aggregated review statistics for one side.
@@ -370,37 +562,34 @@ class SideReviewSummary {
 
   int countOf(MoveQuality quality) => counts[quality] ?? 0;
 
-  static SideReviewSummary fromReviews(Iterable<MoveReview> reviews) {
+  static SideReviewSummary fromReviews(
+    Iterable<MoveReview> reviews, {
+    Map<int, double>? weightsByPly,
+  }) {
     final counts = <MoveQuality, int>{};
-    double accSum = 0.0;
-    double invSum = 0.0;
-    bool hasZero = false;
-    int total = 0;
+    final accs = <double>[];
+    double weightedSum = 0.0;
+    double weightTotal = 0.0;
 
     for (final review in reviews) {
       counts[review.quality] = (counts[review.quality] ?? 0) + 1;
       if (review.quality == .book) continue;
-      accSum += review.accuracy;
-      if (review.accuracy <= 0.0) {
-        hasZero = true;
-      } else {
-        invSum += 1.0 / review.accuracy;
-      }
-      total++;
+      accs.add(review.accuracy);
+      final w = weightsByPly?[review.ply] ?? 1.0;
+      weightedSum += review.accuracy * w;
+      weightTotal += w;
     }
 
-    // Blend arithmetic and harmonic means (matching Chess.com's approach of letting sharp drops
-    // weigh more heavily than an unweighted average, while keeping 100% perfect games at 100%).
     final double? accuracy;
-    if (total == 0) {
+    if (accs.isEmpty) {
       accuracy = null;
     } else {
-      final arithmetic = accSum / total;
-      final harmonic = hasZero ? 0.0 : total / invSum;
-      accuracy = (arithmetic + harmonic) / 2.0;
+      final weighted = weightTotal > 0.0 ? weightedSum / weightTotal : 0.0;
+      final harmonic = _harmonicMean(accs);
+      accuracy = ((weighted + harmonic) / 2.0).clamp(0.0, 100.0);
     }
 
-    return SideReviewSummary(counts: counts.lock, accuracy: accuracy, totalMoves: total);
+    return SideReviewSummary(counts: counts.lock, accuracy: accuracy, totalMoves: accs.length);
   }
 }
 
@@ -423,11 +612,22 @@ class GameReviewSummary {
     Iterable<MoveReview> reviews, {
     required bool usedServerAnalysis,
   }) {
+    final ordered = reviews.toList()..sort((a, b) => a.ply.compareTo(b.ply));
     final byPath = <UciPath, MoveReview>{};
     final whiteReviews = <MoveReview>[];
     final blackReviews = <MoveReview>[];
 
-    for (final review in reviews) {
+    // Build white win-% series for volatility weighting (excluding Book moves).
+    final nonBook = ordered.where((r) => r.quality != .book).toList();
+    final whiteWins = [
+      for (final r in nonBook) r.mover == .white ? r.winAfter : 100.0 - r.winAfter,
+    ];
+    final weights = _volatilityWeights(whiteWins);
+    final weightsByPly = <int, double>{
+      for (int i = 0; i < nonBook.length && i < weights.length; i++) nonBook[i].ply: weights[i],
+    };
+
+    for (final review in ordered) {
       byPath[review.path] = review;
       if (review.mover == .white) {
         whiteReviews.add(review);
@@ -437,8 +637,8 @@ class GameReviewSummary {
     }
 
     return GameReviewSummary(
-      white: SideReviewSummary.fromReviews(whiteReviews),
-      black: SideReviewSummary.fromReviews(blackReviews),
+      white: SideReviewSummary.fromReviews(whiteReviews, weightsByPly: weightsByPly),
+      black: SideReviewSummary.fromReviews(blackReviews, weightsByPly: weightsByPly),
       reviewsByPath: byPath.lock,
       usedServerAnalysis: usedServerAnalysis,
     );
@@ -503,15 +703,15 @@ class ServerEvalPassResult {
   final IMap<UciPath, MoveReview> reviews;
   final bool hasServerEvals;
 
-  /// Indices into [collectMainlineSteps] where the move qualified as `best` and should be checked
-  /// with local Stockfish (`multiPv: 2`) to detect [MoveQuality.great].
+  /// Indices into [collectMainlineSteps] where the move qualified as `best` or `excellent` and
+  /// should be checked with local Stockfish (`multiPv: 2`) to detect [MoveQuality.great].
   final IList<int> greatCandidateIndices;
 
   /// Indices into [collectMainlineSteps] whose before or after evaluation is missing.
   final IList<int> missingEvalIndices;
 }
 
-/// Extracts an [ExternalEval] for a mainline node, synthesizing checkmate evals when omitted.
+/// Extracts an [ExternalEval] for a mainline node, synthesizing checkmate/draw evals when omitted.
 ExternalEval? serverEvalForPosition(ViewBranch branch) {
   final eval = branch.serverEval;
   if (eval != null && eval.hasEval) return eval;
@@ -525,10 +725,6 @@ ExternalEval? serverEvalForPosition(ViewBranch branch) {
 }
 
 /// Performs the instant Pass 1 classification using Lichess server evaluations on [steps].
-///
-/// The initial position (before ply 1) rarely carries a server eval in PGN comments, so a mild
-/// opening baseline (`+0.25` for White, matching Lichess's standard starting eval) is used when
-/// step 0 starts from [Chess.initial] and at least one server eval exists in the game.
 ServerEvalPassResult buildServerEvalPass(List<MainlineStep> steps, {int bookCount = 0}) {
   final hasServerEvals = steps.any((step) => step.branch.serverEval?.hasEval == true);
   if (!hasServerEvals) {
@@ -556,12 +752,14 @@ ServerEvalPassResult buildServerEvalPass(List<MainlineStep> steps, {int bookCoun
       continue;
     }
 
-    final prevWinLoss = i > 0 ? reviews[steps[i - 1].path]?.winLoss : null;
+    final prevReview = i > 0 ? reviews[steps[i - 1].path] : null;
     final review = gradeMove(
       ply: step.ply,
       path: step.path,
       san: step.branch.sanMove.san,
       move: step.branch.sanMove.move,
+      previousMove: i > 0 ? steps[i - 1].branch.sanMove.move : null,
+      previousPosition: i > 0 ? steps[i - 1].beforePosition : null,
       beforePosition: step.beforePosition,
       afterPosition: step.afterPosition,
       afterReplyPosition: i + 1 < steps.length ? steps[i + 1].afterPosition : null,
@@ -570,12 +768,13 @@ ServerEvalPassResult buildServerEvalPass(List<MainlineStep> steps, {int bookCoun
       mover: step.mover,
       evalBefore: evalBefore,
       evalAfter: evalAfter,
-      prevOpponentWinLoss: prevWinLoss,
+      prevOpponentWinBefore: prevReview?.winBefore,
+      prevOpponentWinLoss: prevReview?.winLoss,
       bestMove: evalBefore.bestMove,
     );
 
     reviews[step.path] = review;
-    if (review.quality == .best) {
+    if (review.quality == .best || (review.quality == .excellent && review.winLoss <= 0.5)) {
       greatCandidates.add(i);
     }
   }

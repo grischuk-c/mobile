@@ -3,6 +3,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:lichess_mobile/src/model/analysis/game_review.dart';
 import 'package:lichess_mobile/src/model/common/eval.dart';
 import 'package:lichess_mobile/src/model/common/node.dart';
+import 'package:lichess_mobile/src/model/common/uci.dart';
 
 void main() {
   group('evalToWinPct', () {
@@ -31,6 +32,16 @@ void main() {
       final bigLoss = moveAccuracy(50.0, 30.0);
       expect(smallLoss, greaterThan(bigLoss));
       expect(bigLoss, greaterThanOrEqualTo(0.0));
+    });
+  });
+
+  group('staticExchangeEval', () {
+    test('returns positive gain on undefended piece and 0 on equal trade', () {
+      final freeKnight = Chess.fromSetup(Setup.parseFen('4k3/8/8/4n3/8/8/8/4R2K w - - 0 1'));
+      expect(staticExchangeEval(freeKnight.board, Square.e5, .white), 3);
+
+      final equal = Chess.fromSetup(Setup.parseFen('4k3/8/5p2/4n3/8/8/8/4R2K w - - 0 1'));
+      expect(staticExchangeEval(equal.board, Square.e5, .white), 0);
     });
   });
 
@@ -137,10 +148,10 @@ void main() {
   });
 
   group('isOnlyGoodMove', () {
-    test('returns true when win-% gap is at least 15% in a critical position', () {
+    test('returns true when win-% gap is at least 12% in a critical position', () {
       expect(
         isOnlyGoodMove(
-          evalBefore: const ExternalEval(cp: 250, mate: null),
+          evalBefore: const ExternalEval(cp: 200, mate: null),
           secondBestEvalBefore: const ExternalEval(cp: 50, mate: null),
           mover: .white,
         ),
@@ -156,19 +167,19 @@ void main() {
       );
       expect(
         isOnlyGoodMove(
-          evalBefore: const ExternalEval(cp: -250, mate: null),
-          secondBestEvalBefore: const ExternalEval(cp: -50, mate: null),
+          evalBefore: const ExternalEval(cp: -200, mate: null),
+          secondBestEvalBefore: const ExternalEval(cp: -40, mate: null),
           mover: .black,
         ),
         isTrue,
       );
     });
 
-    test('returns false when gap is under 15% or 2nd-best still wins comfortably', () {
+    test('returns false when gap is under 12% or 2nd-best still wins comfortably', () {
       expect(
         isOnlyGoodMove(
-          evalBefore: const ExternalEval(cp: 200, mate: null),
-          secondBestEvalBefore: const ExternalEval(cp: 50, mate: null),
+          evalBefore: const ExternalEval(cp: 120, mate: null),
+          secondBestEvalBefore: const ExternalEval(cp: 0, mate: null),
           mover: .white,
         ),
         isFalse,
@@ -365,6 +376,32 @@ void main() {
       expect(summary.white.countOf(.book), 1);
       expect(summary.white.countOf(.mistake), 1);
       expect(summary.white.accuracy, 50.0);
+    });
+
+    test('suppresses great on obvious recaptures', () {
+      final before = Chess.fromSetup(Setup.parseFen('4k3/8/8/8/8/8/3q3r/3RK3 b - - 0 1'));
+      final prevMove = Move.parse('d2d1')!;
+      final afterPrev = before.play(prevMove);
+      final recapture = Move.parse('e1d1')!;
+      final after = afterPrev.play(recapture);
+
+      final review = gradeMove(
+        ply: 2,
+        path: UciPath.fromId(UciCharPair.fromMove(recapture)),
+        san: 'Kxd1',
+        move: recapture,
+        previousMove: prevMove,
+        previousPosition: before,
+        beforePosition: afterPrev,
+        afterPosition: after,
+        mover: .white,
+        evalBefore: const ExternalEval(cp: 50, mate: null),
+        evalAfter: const ExternalEval(cp: 50, mate: null),
+        secondBestEvalBefore: const ExternalEval(cp: -400, mate: null),
+        bestMove: recapture.uci,
+      );
+
+      expect(review.quality, MoveQuality.best);
     });
   });
 }
