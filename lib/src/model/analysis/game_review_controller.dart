@@ -17,8 +17,6 @@ import 'package:lichess_mobile/src/model/engine/evaluation_preferences.dart';
 import 'package:lichess_mobile/src/model/engine/opening_book.dart';
 import 'package:lichess_mobile/src/model/engine/opponent_level.dart';
 import 'package:lichess_mobile/src/model/engine/position_evaluator.dart';
-import 'package:lichess_mobile/src/model/explorer/opening_explorer_repository.dart';
-import 'package:lichess_mobile/src/network/connectivity.dart';
 import 'package:lichess_mobile/src/service/opening_service.dart';
 import 'package:lichess_mobile/src/service/weights_service.dart';
 import 'package:logging/logging.dart';
@@ -36,16 +34,6 @@ const kGameReviewMaxDepth = 20;
 ///
 /// Mirrors chess-assistant's minimum depth of 14 in release builds so evaluations stay stable.
 const kGameReviewDepth = kDebugMode ? 12 : 14;
-
-/// Maximum ply checked against the public Lichess Masters opening explorer for `Book` moves.
-const _kMaxOnlineBookPly = 30;
-
-/// Minimum master games and move share for an online Masters DB move to count as `Book`.
-const _kMinMasterBookGames = 5;
-const _kMinMasterBookShare = 0.01;
-
-/// Per-position timeout for online Masters DB lookups so slow networks fall back quickly.
-const _kMasterBookTimeout = Duration(milliseconds: 1500);
 
 /// Lifecycle state of a hybrid post-game review.
 enum GameReviewStatus() { idle, running, done, cancelled, error }
@@ -321,8 +309,7 @@ class GameReviewController(final AnalysisOptions options) extends Notifier<GameR
   }
 
   /// Counts contiguous opening moves from move 1 using Lichess's bundled offline databases
-  /// (`assets/maia/book-high.bin` and `assets/chess_openings.db`), extending with the public
-  /// Lichess Masters opening explorer (`explorer.lichess.org/masters`) when online.
+  /// (`assets/maia/book-high.bin` and `assets/chess_openings.db`).
   Future<int> _countContiguousBookMoves(Variant variant, List<MainlineStep> steps) async {
     if (!kOpeningAllowedVariants.contains(variant) || steps.isEmpty) return 0;
     if (steps.first.beforePosition != Chess.initial) return 0;
@@ -331,8 +318,6 @@ class GameReviewController(final AnalysisOptions options) extends Notifier<GameR
     final polyglotBook = variant == .standard
         ? await ref.read(maiaBookServiceProvider).bookFor(MaiaRating.maia1900)
         : null;
-    final explorerRepo = ref.read(openingExplorerRepositoryProvider);
-    bool onlineAvailable = variant == .standard && ref.read(isDeviceOnlineProvider);
 
     int count = 0;
     for (final step in steps) {
@@ -350,29 +335,7 @@ class GameReviewController(final AnalysisOptions options) extends Notifier<GameR
           _logger.fine('Opening DB lookup failed', e, st);
         }
       }
-
-      bool inMastersDb = false;
-      if (!inPolyglot && !inOpeningsDb && onlineAvailable && step.ply <= _kMaxOnlineBookPly) {
-        try {
-          final entry = await explorerRepo
-              .getMasterDatabase(step.beforePosition.fen, withGames: false)
-              .timeout(_kMasterBookTimeout);
-          final totalGames = entry.moves.fold<int>(0, (sum, move) => sum + move.games);
-          if (totalGames > 0) {
-            inMastersDb = entry.moves.any(
-              (move) =>
-                  move.uci == playedUci &&
-                  move.games >= _kMinMasterBookGames &&
-                  move.games / totalGames >= _kMinMasterBookShare,
-            );
-          }
-        } catch (e, st) {
-          _logger.info('Masters opening lookup unavailable, using offline book only', e, st);
-          onlineAvailable = false;
-        }
-      }
-
-      if (!inPolyglot && !inOpeningsDb && !inMastersDb) break;
+      if (!inPolyglot && !inOpeningsDb) break;
       count++;
     }
     return count;

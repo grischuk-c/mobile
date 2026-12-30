@@ -56,6 +56,17 @@ class _GameAnalysisBoardState()
       analysisPrefs.showAnnotations;
 
   @override
+  bool get suppressNagAnnotation {
+    if (!analysisState.isComputerAnalysisAllowed || !analysisPrefs.showAnnotations) return false;
+    final review = ref.watch(
+      gameReviewControllerProvider(
+        widget.options,
+      ).select((s) => s.summary?.reviewsByPath[analysisState.currentPath]),
+    );
+    return review != null && moveQualityIcon(review.quality) != null;
+  }
+
+  @override
   Annotation? get extraAnnotation {
     if (!analysisState.isComputerAnalysisAllowed || !analysisPrefs.showAnnotations) return null;
     final review = ref.watch(

@@ -88,6 +88,9 @@ abstract class AnalysisBoardState<
   /// Override to display a custom annotation on the current move, e.g. from local game review.
   Annotation? get extraAnnotation => null;
 
+  /// Override to suppress fallback PGN NAG annotations (e.g. when rendering a custom icon shape).
+  bool get suppressNagAnnotation => false;
+
   /// Filters to identify the correct engine evaluation provider instance.
   EngineEvaluationFilters get engineEvaluationFilters;
 
@@ -239,7 +242,9 @@ abstract class AnalysisBoardState<
     final boardPrefs = ref.watch(boardPreferencesProvider);
 
     final currentNode = analysisState.currentNode;
-    final annotation = extraAnnotation ?? (showAnnotations ? makeAnnotation(currentNode.nags) : null);
+    final annotation = suppressNagAnnotation
+        ? null
+        : (extraAnnotation ?? (showAnnotations ? makeAnnotation(currentNode.nags) : null));
     final sanMove = currentNode.sanMove;
 
     final position = analysisState.currentPosition;
