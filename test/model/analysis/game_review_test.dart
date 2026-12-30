@@ -137,10 +137,10 @@ void main() {
   });
 
   group('isOnlyGoodMove', () {
-    test('returns true when win-% gap is at least 10% in a non-decided position', () {
+    test('returns true when win-% gap is at least 15% in a critical position', () {
       expect(
         isOnlyGoodMove(
-          evalBefore: const ExternalEval(cp: 200, mate: null),
+          evalBefore: const ExternalEval(cp: 250, mate: null),
           secondBestEvalBefore: const ExternalEval(cp: 50, mate: null),
           mover: .white,
         ),
@@ -148,36 +148,36 @@ void main() {
       );
       expect(
         isOnlyGoodMove(
-          evalBefore: const ExternalEval(cp: 30, mate: null),
-          secondBestEvalBefore: const ExternalEval(cp: -100, mate: null),
+          evalBefore: const ExternalEval(cp: 0, mate: null),
+          secondBestEvalBefore: const ExternalEval(cp: -400, mate: null),
           mover: .white,
         ),
         isTrue,
       );
       expect(
         isOnlyGoodMove(
-          evalBefore: const ExternalEval(cp: -200, mate: null),
-          secondBestEvalBefore: const ExternalEval(cp: -40, mate: null),
+          evalBefore: const ExternalEval(cp: -250, mate: null),
+          secondBestEvalBefore: const ExternalEval(cp: -50, mate: null),
           mover: .black,
         ),
         isTrue,
       );
     });
 
-    test('returns false when gap is under 10% or position is already trivially winning', () {
+    test('returns false when gap is under 15% or 2nd-best still wins comfortably', () {
       expect(
         isOnlyGoodMove(
-          evalBefore: const ExternalEval(cp: 80, mate: null),
-          secondBestEvalBefore: const ExternalEval(cp: 0, mate: null),
+          evalBefore: const ExternalEval(cp: 200, mate: null),
+          secondBestEvalBefore: const ExternalEval(cp: 50, mate: null),
           mover: .white,
         ),
         isFalse,
       );
-      // +8.0 vs +6.0 is 2.0 pawns apart, but both moves easily win.
+      // +5.0 vs +3.0: 2nd-best move is still winning (~75%+).
       expect(
         isOnlyGoodMove(
-          evalBefore: const ExternalEval(cp: 800, mate: null),
-          secondBestEvalBefore: const ExternalEval(cp: 600, mate: null),
+          evalBefore: const ExternalEval(cp: 500, mate: null),
+          secondBestEvalBefore: const ExternalEval(cp: 300, mate: null),
           mover: .white,
         ),
         isFalse,

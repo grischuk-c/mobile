@@ -163,8 +163,8 @@ MoveQuality classifyMove({
 /// "only good move" (the condition for [MoveQuality.great]).
 ///
 /// Uses a Chess.com-style win-% gap instead of raw centipawns: the 2nd-best move must lose at
-/// least 10% win chance (a Mistake or worse), while excluding already-crushing positions where
-/// the 2nd-best move still wins comfortably and already-lost positions.
+/// least 15% win chance, while excluding already-crushing positions (where the 2nd-best move is
+/// still clearly winning above 75%) and already-lost positions.
 bool isOnlyGoodMove({
   required Eval evalBefore,
   required Eval? secondBestEvalBefore,
@@ -173,7 +173,7 @@ bool isOnlyGoodMove({
   if (secondBestEvalBefore == null) return false;
   final bestWin = evalWinPctForSide(evalBefore, mover);
   final secondWin = evalWinPctForSide(secondBestEvalBefore, mover);
-  return (bestWin - secondWin) >= 10.0 && bestWin >= 30.0 && secondWin <= 85.0;
+  return (bestWin - secondWin) >= 15.0 && bestWin >= 30.0 && secondWin <= 75.0;
 }
 
 /// Whether the move played from [beforePosition] to [afterPosition] sacrificed material.
