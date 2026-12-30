@@ -16,6 +16,7 @@ import 'package:lichess_mobile/src/model/engine/engine_utils.dart';
 import 'package:lichess_mobile/src/model/engine/evaluation_preferences.dart';
 import 'package:lichess_mobile/src/model/engine/opening_book.dart';
 import 'package:lichess_mobile/src/model/engine/opponent_level.dart';
+import 'package:lichess_mobile/src/model/engine/position_evaluator.dart';
 import 'package:lichess_mobile/src/service/opening_service.dart';
 import 'package:lichess_mobile/src/service/weights_service.dart';
 import 'package:logging/logging.dart';
@@ -205,6 +206,9 @@ class GameReviewController(final AnalysisOptions options) extends Notifier<GameR
     final spec = await _resolveSpec(analysisState.variant, steps.first.beforePosition);
     if (!ref.mounted || _cancelled) return;
 
+    // Pause live position evaluation so navigating with < / > never interrupts the shared engine.
+    ref.read(positionEvaluatorProvider(analysisState.evaluationContext).notifier).stop();
+
     final subscription = ref.listen<AsyncValue<Engine>>(engineProvider(spec), (_, _) {});
     try {
       final engine = await ref.read(engineProvider(spec).future);
@@ -271,6 +275,9 @@ class GameReviewController(final AnalysisOptions options) extends Notifier<GameR
         reviewedCount: completed,
         totalCount: orderedPositions.length,
       );
+      if (evalPrefs.isEnabled) {
+        ref.read(analysisControllerProvider(options).notifier).requestEval();
+      }
     } catch (e, st) {
       _logger.warning('Game review failed', e, st);
       if (!ref.mounted) return;
@@ -442,6 +449,9 @@ class GameReviewController(final AnalysisOptions options) extends Notifier<GameR
     try {
       final bestMove = await search.bestMove;
       if (_cancelled) return null;
+      // If another caller superseded this search, bestMove completes with null without _cancelled
+      // being set — do not accept a truncated/shallow eval.
+      if (bestMove == null) return null;
 
       final pv1 = bestByPv[1];
       if (pv1 == null) return null;

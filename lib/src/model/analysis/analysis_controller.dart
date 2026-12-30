@@ -10,6 +10,7 @@ import 'package:intl/intl.dart';
 import 'package:lichess_mobile/src/model/analysis/analysis_preferences.dart';
 import 'package:lichess_mobile/src/model/analysis/common_analysis_state.dart';
 import 'package:lichess_mobile/src/model/analysis/forecast.dart';
+import 'package:lichess_mobile/src/model/analysis/game_review_controller.dart';
 import 'package:lichess_mobile/src/model/analysis/opening_explorer_mixin.dart';
 import 'package:lichess_mobile/src/model/analysis/server_analysis_mixin.dart';
 import 'package:lichess_mobile/src/model/common/chess.dart';
@@ -425,6 +426,12 @@ class AnalysisController(final AnalysisOptions options)
     }
 
     _addNewLiveMoves([fenEvent.lastMove]);
+  }
+
+  @override
+  void requestEval({bool goDeeper = false}) {
+    if (ref.read(gameReviewControllerProvider(options)).isRunning) return;
+    super.requestEval(goDeeper: goDeeper);
   }
 
   @override
