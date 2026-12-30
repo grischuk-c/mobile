@@ -74,8 +74,23 @@ class _GameAnalysisBoardState()
   @override
   ISet<Shape> get extraShapes {
     final analysisState = ref.watch(analysisControllerProvider(widget.options)).requireValue;
-    final pgnShapes = ISet(analysisState.pgnShapes.map((shape) => shape.chessground));
-    return pgnShapes;
+    final pgnShapes = analysisState.pgnShapes.map((shape) => shape.chessground);
+    final review = analysisState.isComputerAnalysisAllowed && analysisPrefs.showAnnotations
+        ? ref.watch(
+            gameReviewControllerProvider(
+              widget.options,
+            ).select((s) => s.summary?.reviewsByPath[analysisState.currentPath]),
+          )
+        : null;
+    final sanMove = analysisState.currentNode.sanMove;
+    final position = analysisState.currentPosition;
+    final castleDestination = sanMove != null && sanMove.isCastles && position != null
+        ? position.board.kingOf(position.turn.opposite)
+        : null;
+    final bookShape = review?.quality == .book && sanMove != null
+        ? moveQualityBookShape(castleDestination ?? sanMove.move.to)
+        : null;
+    return ISet({...pgnShapes, ?bookShape});
   }
 }
 

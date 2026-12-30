@@ -227,6 +227,56 @@ void main() {
         isFalse,
       );
     });
+
+    test('does not award brilliant for temporary fork tactic like 6... Nxe4 Qxe5', () {
+      final root = Root.fromPgnMoves(
+        'e4 c5 Nf3 Nc6 Nc3 Nf6 Bb5 e5 Bxc6 dxc6 Nxe5 Nxe4 Nxe4 Qd4 O-O Qxe5',
+      );
+      final steps = collectMainlineSteps(root.view);
+      final nxe4Idx = 11; // 6... Nxe4
+      final step = steps[nxe4Idx];
+
+      final review = gradeMove(
+        ply: step.ply,
+        path: step.path,
+        san: step.branch.sanMove.san,
+        move: step.branch.sanMove.move,
+        beforePosition: step.beforePosition,
+        afterPosition: step.afterPosition,
+        afterReplyPosition: steps[nxe4Idx + 1].afterPosition,
+        afterRecapturePosition: steps[nxe4Idx + 2].afterPosition,
+        afterSecondRecapturePosition: steps[nxe4Idx + 4].afterPosition,
+        mover: step.mover,
+        evalBefore: const ExternalEval(cp: 50, mate: null),
+        evalAfter: const ExternalEval(cp: 50, mate: null),
+        bestMove: step.branch.sanMove.move.uci,
+      );
+
+      expect(review.quality, MoveQuality.best);
+      expect(review.accuracy, 100.0);
+    });
+
+    test('treats matching the engine best move as 0 win loss despite eval jitter', () {
+      final root = Root.fromPgnMoves('e4 c5');
+      final step = collectMainlineSteps(root.view).first;
+
+      final review = gradeMove(
+        ply: step.ply,
+        path: step.path,
+        san: step.branch.sanMove.san,
+        move: step.branch.sanMove.move,
+        beforePosition: step.beforePosition,
+        afterPosition: step.afterPosition,
+        mover: step.mover,
+        evalBefore: const ExternalEval(cp: 60, mate: null),
+        evalAfter: const ExternalEval(cp: 20, mate: null),
+        bestMove: step.branch.sanMove.move.uci,
+      );
+
+      expect(review.winLoss, 0.0);
+      expect(review.accuracy, 100.0);
+      expect(review.quality, MoveQuality.best);
+    });
   });
 
   group('buildServerEvalPass', () {
@@ -260,6 +310,44 @@ void main() {
       expect(pass1.greatCandidateIndices, isNotEmpty);
       expect(pass1.reviews[steps[0].path]?.quality, MoveQuality.best);
       expect(pass1.reviews[steps[1].path]?.quality, MoveQuality.best);
+    });
+
+    test('skips book prefix moves from server eval pass and accuracy mean', () {
+      final root = Root.fromPgnMoves('e4 c5 Nf3 Nc6');
+      final steps = collectMainlineSteps(root.view);
+      final pass1 = buildServerEvalPass(steps, bookCount: 2);
+
+      expect(pass1.hasServerEvals, isFalse);
+      expect(pass1.missingEvalIndices.unlock, [2, 3]);
+
+      final summary = GameReviewSummary.fromReviews([
+        MoveReview(
+          ply: 1,
+          path: steps[0].path,
+          san: 'e4',
+          mover: .white,
+          quality: .book,
+          winBefore: 50.0,
+          winAfter: 50.0,
+          winLoss: 0.0,
+          accuracy: 100.0,
+        ),
+        MoveReview(
+          ply: 3,
+          path: steps[2].path,
+          san: 'Nf3',
+          mover: .white,
+          quality: .mistake,
+          winBefore: 50.0,
+          winAfter: 35.0,
+          winLoss: 15.0,
+          accuracy: 50.0,
+        ),
+      ], usedServerAnalysis: false);
+
+      expect(summary.white.countOf(.book), 1);
+      expect(summary.white.countOf(.mistake), 1);
+      expect(summary.white.accuracy, 50.0);
     });
   });
 }

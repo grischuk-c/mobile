@@ -7,13 +7,14 @@ import 'package:lichess_mobile/src/model/common/node.dart';
 import 'package:lichess_mobile/src/model/common/uci.dart';
 import 'package:meta/meta.dart';
 
-/// Move quality grades modeled after chess-assistant's move classification.
+/// Move quality grades modeled after Chess.com / chess-assistant move classification.
 enum MoveQuality(final String label, final String symbol) {
   brilliant('Brilliant', '!!'),
   great('Great', '!'),
   best('Best', '★'),
   excellent('Excellent', '✓'),
   good('Good', '•'),
+  book('Book', 'B'),
   inaccuracy('Inaccuracy', '?!'),
   miss('Miss', '✗'),
   mistake('Mistake', '?'),
@@ -224,6 +225,37 @@ class MoveReview {
   final bool checkedSecondBest;
 }
 
+/// Returns true when the opponent captured material on the reply ([afterReplyPosition]) but the
+/// mover won it back within the next 1–2 moves ([afterRecapturePosition] or
+/// [afterSecondRecapturePosition]) — e.g. `6... Nxe4 7. Nxe4 Qd4 8. O-O Qxe5`.
+bool _isTemporaryTacticRecovered({
+  required Position beforePosition,
+  required Position? afterReplyPosition,
+  required Position? afterRecapturePosition,
+  required Position? afterSecondRecapturePosition,
+  required Side mover,
+}) {
+  if (afterReplyPosition == null) return false;
+  final opponent = mover.opposite;
+  final diffBefore = sideMaterial(beforePosition, mover) - sideMaterial(beforePosition, opponent);
+  final diffAfterReply =
+      sideMaterial(afterReplyPosition, mover) - sideMaterial(afterReplyPosition, opponent);
+  if (diffAfterReply >= diffBefore) return false;
+
+  if (afterRecapturePosition != null) {
+    final diffAfterRecap =
+        sideMaterial(afterRecapturePosition, mover) - sideMaterial(afterRecapturePosition, opponent);
+    if (diffAfterRecap >= diffBefore) return true;
+  }
+  if (afterSecondRecapturePosition != null) {
+    final diffAfterSecond =
+        sideMaterial(afterSecondRecapturePosition, mover) -
+        sideMaterial(afterSecondRecapturePosition, opponent);
+    if (diffAfterSecond >= diffBefore) return true;
+  }
+  return false;
+}
+
 /// Grades a single move from its before/after positions and evaluations.
 MoveReview gradeMove({
   required int ply,
@@ -234,6 +266,7 @@ MoveReview gradeMove({
   required Position afterPosition,
   Position? afterReplyPosition,
   Position? afterRecapturePosition,
+  Position? afterSecondRecapturePosition,
   required Side mover,
   required Eval evalBefore,
   required Eval evalAfter,
@@ -244,12 +277,15 @@ MoveReview gradeMove({
 }) {
   final winBefore = evalWinPctForSide(evalBefore, mover);
   final winAfter = evalWinPctForSide(evalAfter, mover);
-  final winLoss = math.max(0.0, winBefore - winAfter);
+  final matchedEngineBest = move != null && bestMove != null && move.uci == bestMove;
+  // When the player literally chose the engine's #1 move, treat win loss as 0 so depth-to-depth
+  // horizon noise between consecutive searches doesn't downgrade Best/Great moves or accuracy.
+  final winLoss = matchedEngineBest ? 0.0 : math.max(0.0, winBefore - winAfter);
 
   final legalCount = legalMoveCount(beforePosition);
   final isForced = legalCount <= 1;
 
-  final playedBest = winLoss <= 0.5;
+  final playedBest = matchedEngineBest || winLoss <= 0.5;
   final onlyGood =
       !isForced &&
       isOnlyGoodMove(
@@ -257,11 +293,20 @@ MoveReview gradeMove({
         secondBestEvalBefore: secondBestEvalBefore,
         mover: mover,
       );
-  // Chess.com-style Brilliant: a sound, non-forced sacrifice that keeps the mover playable/winning
-  // and isn't played when already overwhelmingly winning.
+  // Chess.com-style Brilliant: a sound, non-forced sacrifice that keeps the mover playable/winning,
+  // isn't played when already overwhelmingly winning, and isn't merely a temporary fork/trade that
+  // wins the material straight back.
   final eligibleForBrilliant = !isForced && winAfter >= 35.0 && winBefore <= 92.0;
+  final recoveredSoon = _isTemporaryTacticRecovered(
+    beforePosition: beforePosition,
+    afterReplyPosition: afterReplyPosition,
+    afterRecapturePosition: afterRecapturePosition,
+    afterSecondRecapturePosition: afterSecondRecapturePosition,
+    mover: mover,
+  );
   final offeredSacrifice =
       eligibleForBrilliant &&
+      !recoveredSoon &&
       isOfferedPieceSacrifice(
         beforePosition: beforePosition,
         afterPosition: afterPosition,
@@ -270,6 +315,7 @@ MoveReview gradeMove({
       );
   final acceptedSacrifice =
       eligibleForBrilliant &&
+      !recoveredSoon &&
       isMaterialSacrifice(
         beforePosition: beforePosition,
         afterPosition: afterPosition,
@@ -297,7 +343,7 @@ MoveReview gradeMove({
     winBefore: winBefore,
     winAfter: winAfter,
     winLoss: winLoss,
-    accuracy: moveAccuracy(winBefore, winAfter),
+    accuracy: matchedEngineBest ? 100.0 : moveAccuracy(winBefore, winAfter),
     bestMove: bestMove,
     checkedSecondBest: secondBestEvalBefore != null,
   );
@@ -321,19 +367,34 @@ class SideReviewSummary {
   static SideReviewSummary fromReviews(Iterable<MoveReview> reviews) {
     final counts = <MoveQuality, int>{};
     double accSum = 0.0;
+    double invSum = 0.0;
+    bool hasZero = false;
     int total = 0;
 
     for (final review in reviews) {
       counts[review.quality] = (counts[review.quality] ?? 0) + 1;
+      if (review.quality == .book) continue;
       accSum += review.accuracy;
+      if (review.accuracy <= 0.0) {
+        hasZero = true;
+      } else {
+        invSum += 1.0 / review.accuracy;
+      }
       total++;
     }
 
-    return SideReviewSummary(
-      counts: counts.lock,
-      accuracy: total > 0 ? accSum / total : null,
-      totalMoves: total,
-    );
+    // Blend arithmetic and harmonic means (matching Chess.com's approach of letting sharp drops
+    // weigh more heavily than an unweighted average, while keeping 100% perfect games at 100%).
+    final double? accuracy;
+    if (total == 0) {
+      accuracy = null;
+    } else {
+      final arithmetic = accSum / total;
+      final harmonic = hasZero ? 0.0 : total / invSum;
+      accuracy = (arithmetic + harmonic) / 2.0;
+    }
+
+    return SideReviewSummary(counts: counts.lock, accuracy: accuracy, totalMoves: total);
   }
 }
 
@@ -462,14 +523,14 @@ ExternalEval? serverEvalForPosition(ViewBranch branch) {
 /// The initial position (before ply 1) rarely carries a server eval in PGN comments, so a mild
 /// opening baseline (`+0.25` for White, matching Lichess's standard starting eval) is used when
 /// step 0 starts from [Chess.initial] and at least one server eval exists in the game.
-ServerEvalPassResult buildServerEvalPass(List<MainlineStep> steps) {
+ServerEvalPassResult buildServerEvalPass(List<MainlineStep> steps, {int bookCount = 0}) {
   final hasServerEvals = steps.any((step) => step.branch.serverEval?.hasEval == true);
   if (!hasServerEvals) {
     return ServerEvalPassResult(
       reviews: const IMapConst({}),
       hasServerEvals: false,
       greatCandidateIndices: const IListConst([]),
-      missingEvalIndices: List<int>.generate(steps.length, (i) => i).lock,
+      missingEvalIndices: [for (int i = bookCount; i < steps.length; i++) i].lock,
     );
   }
 
@@ -477,7 +538,7 @@ ServerEvalPassResult buildServerEvalPass(List<MainlineStep> steps) {
   final greatCandidates = <int>[];
   final missingEvals = <int>[];
 
-  for (int i = 0; i < steps.length; i++) {
+  for (int i = bookCount; i < steps.length; i++) {
     final step = steps[i];
     final evalBefore = i == 0
         ? (step.beforePosition == Chess.initial ? const ExternalEval(cp: 25, mate: null) : null)
@@ -499,6 +560,7 @@ ServerEvalPassResult buildServerEvalPass(List<MainlineStep> steps) {
       afterPosition: step.afterPosition,
       afterReplyPosition: i + 1 < steps.length ? steps[i + 1].afterPosition : null,
       afterRecapturePosition: i + 2 < steps.length ? steps[i + 2].afterPosition : null,
+      afterSecondRecapturePosition: i + 4 < steps.length ? steps[i + 4].afterPosition : null,
       mover: step.mover,
       evalBefore: evalBefore,
       evalAfter: evalAfter,

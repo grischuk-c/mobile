@@ -14,6 +14,9 @@ import 'package:lichess_mobile/src/model/engine/engine_providers.dart';
 import 'package:lichess_mobile/src/model/engine/engine_spec.dart';
 import 'package:lichess_mobile/src/model/engine/engine_utils.dart';
 import 'package:lichess_mobile/src/model/engine/evaluation_preferences.dart';
+import 'package:lichess_mobile/src/model/engine/opening_book.dart';
+import 'package:lichess_mobile/src/model/engine/opponent_level.dart';
+import 'package:lichess_mobile/src/service/opening_service.dart';
 import 'package:lichess_mobile/src/service/weights_service.dart';
 import 'package:logging/logging.dart';
 import 'package:multistockfish/multistockfish.dart';
@@ -140,8 +143,25 @@ class GameReviewController(final AnalysisOptions options) extends Notifier<GameR
     if (steps.isEmpty) return;
 
     _cancelled = false;
-    final pass1 = buildServerEvalPass(steps);
-    final reviewsByPath = Map<UciPath, MoveReview>.of(pass1.reviews.unlock);
+    final bookCount = await _countContiguousBookMoves(analysisState.variant, steps);
+    if (!ref.mounted || _cancelled) return;
+
+    final pass1 = buildServerEvalPass(steps, bookCount: bookCount);
+    final reviewsByPath = <UciPath, MoveReview>{
+      for (int i = 0; i < bookCount; i++)
+        steps[i].path: MoveReview(
+          ply: steps[i].ply,
+          path: steps[i].path,
+          san: steps[i].branch.sanMove.san,
+          mover: steps[i].mover,
+          quality: .book,
+          winBefore: 50.0,
+          winAfter: 50.0,
+          winLoss: 0.0,
+          accuracy: 100.0,
+        ),
+      ...pass1.reviews.unlock,
+    };
 
     final positionsToEval = <int>{};
     if (pass1.hasServerEvals) {
@@ -157,18 +177,21 @@ class GameReviewController(final AnalysisOptions options) extends Notifier<GameR
         if (!hasAfter) positionsToEval.add(idx + 1);
       }
     } else {
-      for (int i = 0; i <= steps.length; i++) {
+      for (int i = bookCount; i <= steps.length; i++) {
         positionsToEval.add(i);
       }
     }
 
     final orderedPositions = positionsToEval.toList()..sort();
 
-    // Publish the instant server-eval pass immediately before starting any local engine work.
+    // Publish book moves + instant server-eval pass immediately before starting local Stockfish.
     state = GameReviewState(
       status: orderedPositions.isEmpty ? .done : .running,
-      summary: pass1.hasServerEvals
-          ? GameReviewSummary.fromReviews(reviewsByPath.values, usedServerAnalysis: true)
+      summary: pass1.hasServerEvals || bookCount > 0
+          ? GameReviewSummary.fromReviews(
+              reviewsByPath.values,
+              usedServerAnalysis: pass1.hasServerEvals,
+            )
           : null,
       reviewedCount: 0,
       totalCount: orderedPositions.length,
@@ -221,6 +244,7 @@ class GameReviewController(final AnalysisOptions options) extends Notifier<GameR
         _recomputeAffectedMoves(
           steps: steps,
           posIndex: posIndex,
+          bookCount: bookCount,
           pass1: pass1,
           localCache: localCache,
           reviewsByPath: reviewsByPath,
@@ -277,20 +301,53 @@ class GameReviewController(final AnalysisOptions options) extends Notifier<GameR
     state = GameReviewState(depth: state.depth);
   }
 
+  /// Counts contiguous opening moves from move 1 using Lichess's bundled SQLite openings DB
+  /// (`assets/chess_openings.db`) and Polyglot high-rated opening book (`assets/maia/book-high.bin`).
+  Future<int> _countContiguousBookMoves(Variant variant, List<MainlineStep> steps) async {
+    if (!kOpeningAllowedVariants.contains(variant) || steps.isEmpty) return 0;
+    if (steps.first.beforePosition != Chess.initial) return 0;
+
+    final openingService = ref.read(openingServiceProvider);
+    final polyglotBook = variant == .standard
+        ? await ref.read(maiaBookServiceProvider).bookFor(MaiaRating.maia1900)
+        : null;
+
+    int count = 0;
+    for (final step in steps) {
+      final inPolyglot =
+          polyglotBook != null &&
+          polyglotBook.movesFor(step.beforePosition).any((m) => m.uci == step.branch.sanMove.move.uci);
+      bool inOpeningsDb = false;
+      if (!inPolyglot) {
+        try {
+          inOpeningsDb = await openingService.fetchFromFen(step.afterPosition.fen) != null;
+        } catch (e, st) {
+          _logger.fine('Opening DB lookup failed', e, st);
+        }
+      }
+      if (!inPolyglot && !inOpeningsDb) break;
+      count++;
+    }
+    return count;
+  }
+
   void _recomputeAffectedMoves({
     required List<MainlineStep> steps,
     required int posIndex,
+    required int bookCount,
     required ServerEvalPassResult pass1,
     required Map<int, _PositionEvalResult> localCache,
     required Map<UciPath, MoveReview> reviewsByPath,
   }) {
     final indicesToUpdate = <int>{
-      if (posIndex < steps.length &&
+      if (posIndex >= bookCount &&
+          posIndex < steps.length &&
           (!pass1.hasServerEvals ||
               pass1.greatCandidateIndices.contains(posIndex) ||
               pass1.missingEvalIndices.contains(posIndex)))
         posIndex,
-      if (posIndex > 0 && (!pass1.hasServerEvals || pass1.missingEvalIndices.contains(posIndex - 1)))
+      if (posIndex > bookCount &&
+          (!pass1.hasServerEvals || pass1.missingEvalIndices.contains(posIndex - 1)))
         posIndex - 1,
     };
 
@@ -327,6 +384,9 @@ class GameReviewController(final AnalysisOptions options) extends Notifier<GameR
         afterReplyPosition: stepIdx + 1 < steps.length ? steps[stepIdx + 1].afterPosition : null,
         afterRecapturePosition: stepIdx + 2 < steps.length
             ? steps[stepIdx + 2].afterPosition
+            : null,
+        afterSecondRecapturePosition: stepIdx + 4 < steps.length
+            ? steps[stepIdx + 4].afterPosition
             : null,
         mover: step.mover,
         evalBefore: evalBefore,

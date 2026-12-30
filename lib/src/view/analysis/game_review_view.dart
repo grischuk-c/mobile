@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 
 import 'package:chessground/chessground.dart';
+import 'package:dartchess/dartchess.dart';
 import 'package:fast_immutable_collections/fast_immutable_collections.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:lichess_mobile/src/model/analysis/analysis_controller.dart';
@@ -18,6 +19,7 @@ Color moveQualityColor(MoveQuality quality) => switch (quality) {
   .best => LichessColors.green,
   .excellent => const Color(0xFF66BA6B),
   .good => const Color(0xFF26A69A),
+  .book => const Color(0xFFA88865),
   .inaccuracy => LichessColors.inaccuracy,
   .miss => const Color(0xFFF27333),
   .mistake => LichessColors.mistake,
@@ -25,8 +27,27 @@ Color moveQualityColor(MoveQuality quality) => switch (quality) {
 };
 
 /// Chessground board [Annotation] for a [MoveQuality].
-Annotation moveQualityAnnotation(MoveQuality quality) =>
-    Annotation(symbol: quality.symbol, color: moveQualityColor(quality));
+///
+/// [MoveQuality.book] uses [moveQualityBookShape] instead so it can render a book icon.
+Annotation? moveQualityAnnotation(MoveQuality quality) => quality == .book
+    ? null
+    : Annotation(symbol: quality.symbol, color: moveQualityColor(quality));
+
+/// Chessground board badge rendering a white book icon on a bronze circle for [MoveQuality.book].
+CustomShape moveQualityBookShape(Square square) => CustomShape(
+  orig: square,
+  scale: 0.5,
+  child: FractionalTranslation(
+    translation: const Offset(0.82, -0.84),
+    child: Container(
+      decoration: BoxDecoration(color: moveQualityColor(.book), shape: .circle),
+      padding: const EdgeInsets.all(6.0),
+      child: const FittedBox(
+        child: Icon(Icons.menu_book_rounded, color: Colors.white, semanticLabel: 'Book move'),
+      ),
+    ),
+  ),
+);
 
 /// Maps mainline paths to lightweight annotation badges for `DebouncedPgnTreeView`.
 IMap<UciPath, ({String symbol, Color color})> moveReviewBadgesFromSummary(
@@ -44,6 +65,7 @@ const _displayedQualities = [
   MoveQuality.best,
   MoveQuality.excellent,
   MoveQuality.good,
+  MoveQuality.book,
   MoveQuality.inaccuracy,
   MoveQuality.miss,
   MoveQuality.mistake,
@@ -235,7 +257,7 @@ class const GameReviewCard({required final AnalysisOptions options, super.key})
                         ],
                       ),
                       for (final quality in _displayedQualities)
-                        if (quality != .miss ||
+                        if ((quality != .miss && quality != .book) ||
                             summary.white.countOf(quality) > 0 ||
                             summary.black.countOf(quality) > 0)
                           TableRow(
@@ -275,14 +297,20 @@ class const GameReviewCard({required final AnalysisOptions options, super.key})
                                         color: moveQualityColor(quality),
                                         borderRadius: const BorderRadius.all(Radius.circular(10.0)),
                                       ),
-                                      child: Text(
-                                        quality.symbol,
-                                        style: const TextStyle(
-                                          color: Colors.white,
-                                          fontSize: 11,
-                                          fontWeight: .bold,
-                                        ),
-                                      ),
+                                      child: quality == .book
+                                          ? const Icon(
+                                              Icons.menu_book_rounded,
+                                              color: Colors.white,
+                                              size: 13,
+                                            )
+                                          : Text(
+                                              quality.symbol,
+                                              style: const TextStyle(
+                                                color: Colors.white,
+                                                fontSize: 11,
+                                                fontWeight: .bold,
+                                              ),
+                                            ),
                                     ),
                                     const SizedBox(width: 8.0),
                                     SizedBox(
