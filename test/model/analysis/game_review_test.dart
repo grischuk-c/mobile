@@ -137,11 +137,19 @@ void main() {
   });
 
   group('isOnlyGoodMove', () {
-    test('returns true when best exceeds second-best by at least 1.5 pawns', () {
+    test('returns true when win-% gap is at least 10% in a non-decided position', () {
       expect(
         isOnlyGoodMove(
           evalBefore: const ExternalEval(cp: 200, mate: null),
           secondBestEvalBefore: const ExternalEval(cp: 50, mate: null),
+          mover: .white,
+        ),
+        isTrue,
+      );
+      expect(
+        isOnlyGoodMove(
+          evalBefore: const ExternalEval(cp: 30, mate: null),
+          secondBestEvalBefore: const ExternalEval(cp: -100, mate: null),
           mover: .white,
         ),
         isTrue,
@@ -156,11 +164,20 @@ void main() {
       );
     });
 
-    test('returns false when gap is under 1.5 pawns', () {
+    test('returns false when gap is under 10% or position is already trivially winning', () {
       expect(
         isOnlyGoodMove(
-          evalBefore: const ExternalEval(cp: 120, mate: null),
+          evalBefore: const ExternalEval(cp: 80, mate: null),
           secondBestEvalBefore: const ExternalEval(cp: 0, mate: null),
+          mover: .white,
+        ),
+        isFalse,
+      );
+      // +8.0 vs +6.0 is 2.0 pawns apart, but both moves easily win.
+      expect(
+        isOnlyGoodMove(
+          evalBefore: const ExternalEval(cp: 800, mate: null),
+          secondBestEvalBefore: const ExternalEval(cp: 600, mate: null),
           mover: .white,
         ),
         isFalse,

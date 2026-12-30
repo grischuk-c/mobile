@@ -1184,11 +1184,15 @@ class const InlineMove({
         : branch.sanMove.san;
     final badges = params.moveReviewBadges;
     final reviewBadge = params.shouldShowAnnotations && badges != null ? badges[path] : null;
-    final isBookBadge = reviewBadge?.symbol == 'B';
+    final inlineIcon = switch (reviewBadge?.symbol) {
+      'B' => Icons.menu_book_rounded,
+      '👍' => Icons.thumb_up_rounded,
+      _ => null,
+    };
     final moveWithNag =
         san +
         (reviewBadge != null
-            ? (isBookBadge ? '' : reviewBadge.symbol)
+            ? (inlineIcon != null ? '' : reviewBadge.symbol)
             : (branch.nags != null && params.shouldShowAnnotations
                   ? moveAnnotationChar(branch.nags!)
                   : ''));
@@ -1249,13 +1253,13 @@ class const InlineMove({
                           : reviewBadge?.color ?? _textColor(context, isCurrentMove ? 1 : 0.9, nag: nag),
                     ),
                   ),
-                  if (isBookBadge)
+                  if (inlineIcon != null)
                     WidgetSpan(
                       alignment: .middle,
                       child: Padding(
                         padding: const EdgeInsets.only(left: 2.0),
                         child: Icon(
-                          Icons.menu_book_rounded,
+                          inlineIcon,
                           size: (moveTextStyle.fontSize ?? 14.0) - 1.0,
                           color: isPremove ? LichessColors.brag : reviewBadge!.color,
                         ),

@@ -28,22 +28,34 @@ Color moveQualityColor(MoveQuality quality) => switch (quality) {
 
 /// Chessground board [Annotation] for a [MoveQuality].
 ///
-/// [MoveQuality.book] uses [moveQualityBookShape] instead so it can render a book icon.
-Annotation? moveQualityAnnotation(MoveQuality quality) => quality == .book
+/// [MoveQuality.book] and [MoveQuality.excellent] use [moveQualityIconShape] instead so they can
+/// render crisp vector icons.
+Annotation? moveQualityAnnotation(MoveQuality quality) => quality == .book || quality == .excellent
     ? null
     : Annotation(symbol: quality.symbol, color: moveQualityColor(quality));
 
-/// Chessground board badge rendering a white book icon on a bronze circle for [MoveQuality.book].
-CustomShape moveQualityBookShape(Square square) => CustomShape(
+/// Optional vector icon for [MoveQuality] grades that render an icon badge instead of text.
+IconData? moveQualityIcon(MoveQuality quality) => switch (quality) {
+  .book => Icons.menu_book_rounded,
+  .excellent => Icons.thumb_up_rounded,
+  _ => null,
+};
+
+/// Chessground board badge rendering a white vector icon on a colored circle.
+CustomShape moveQualityIconShape(Square square, MoveQuality quality) => CustomShape(
   orig: square,
   scale: 0.5,
   child: FractionalTranslation(
     translation: const Offset(0.82, -0.84),
     child: Container(
-      decoration: BoxDecoration(color: moveQualityColor(.book), shape: .circle),
+      decoration: BoxDecoration(color: moveQualityColor(quality), shape: .circle),
       padding: const EdgeInsets.all(6.0),
-      child: const FittedBox(
-        child: Icon(Icons.menu_book_rounded, color: Colors.white, semanticLabel: 'Book move'),
+      child: FittedBox(
+        child: Icon(
+          moveQualityIcon(quality)!,
+          color: Colors.white,
+          semanticLabel: '${quality.label} move',
+        ),
       ),
     ),
   ),
@@ -297,9 +309,9 @@ class const GameReviewCard({required final AnalysisOptions options, super.key})
                                         color: moveQualityColor(quality),
                                         borderRadius: const BorderRadius.all(Radius.circular(10.0)),
                                       ),
-                                      child: quality == .book
-                                          ? const Icon(
-                                              Icons.menu_book_rounded,
+                                      child: moveQualityIcon(quality) != null
+                                          ? Icon(
+                                              moveQualityIcon(quality)!,
                                               color: Colors.white,
                                               size: 13,
                                             )

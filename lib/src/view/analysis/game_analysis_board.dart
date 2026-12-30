@@ -87,10 +87,11 @@ class _GameAnalysisBoardState()
     final castleDestination = sanMove != null && sanMove.isCastles && position != null
         ? position.board.kingOf(position.turn.opposite)
         : null;
-    final bookShape = review?.quality == .book && sanMove != null
-        ? moveQualityBookShape(castleDestination ?? sanMove.move.to)
+    final iconShape =
+        review != null && moveQualityIcon(review.quality) != null && sanMove != null
+        ? moveQualityIconShape(castleDestination ?? sanMove.move.to, review.quality)
         : null;
-    return ISet({...pgnShapes, ?bookShape});
+    return ISet({...pgnShapes, ?iconShape});
   }
 }
 

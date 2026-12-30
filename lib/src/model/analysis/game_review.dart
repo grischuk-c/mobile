@@ -12,8 +12,8 @@ enum MoveQuality(final String label, final String symbol) {
   brilliant('Brilliant', '!!'),
   great('Great', '!'),
   best('Best', '★'),
-  excellent('Excellent', '✓'),
-  good('Good', '•'),
+  excellent('Excellent', '👍'),
+  good('Good', '✓'),
   book('Book', 'B'),
   inaccuracy('Inaccuracy', '?!'),
   miss('Miss', '✗'),
@@ -161,15 +161,19 @@ MoveQuality classifyMove({
 
 /// Whether [evalBefore] is sufficiently better than [secondBestEvalBefore] to count as an
 /// "only good move" (the condition for [MoveQuality.great]).
+///
+/// Uses a Chess.com-style win-% gap instead of raw centipawns: the 2nd-best move must lose at
+/// least 10% win chance (a Mistake or worse), while excluding already-crushing positions where
+/// the 2nd-best move still wins comfortably and already-lost positions.
 bool isOnlyGoodMove({
   required Eval evalBefore,
   required Eval? secondBestEvalBefore,
   required Side mover,
 }) {
   if (secondBestEvalBefore == null) return false;
-  final bestPawns = evalPawnsForSide(evalBefore, mover);
-  final secondPawns = evalPawnsForSide(secondBestEvalBefore, mover);
-  return (bestPawns - secondPawns) >= 1.5;
+  final bestWin = evalWinPctForSide(evalBefore, mover);
+  final secondWin = evalWinPctForSide(secondBestEvalBefore, mover);
+  return (bestWin - secondWin) >= 10.0 && bestWin >= 30.0 && secondWin <= 85.0;
 }
 
 /// Whether the move played from [beforePosition] to [afterPosition] sacrificed material.
