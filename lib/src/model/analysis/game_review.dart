@@ -16,8 +16,8 @@ enum MoveQuality(final String label, final String symbol) {
   good('Good', '✓'),
   book('Book', 'B'),
   inaccuracy('Inaccuracy', '?!'),
-  miss('Miss', '✗'),
   mistake('Mistake', '?'),
+  miss('Miss', '✗'),
   blunder('Blunder', '??');
 }
 
@@ -150,7 +150,7 @@ MoveQuality classifyMove({
 }) {
   if (playedBest && sacrificed) return .brilliant;
   if (playedBest && onlyGood) return .great;
-  if (winLoss <= 0.5) return .best;
+  if (playedBest) return .best;
   if (winLoss <= 2.0) return .excellent;
   if (winLoss <= 5.0) return .good;
   if (winLoss <= 10.0) return .inaccuracy;
@@ -289,7 +289,9 @@ MoveReview gradeMove({
   final legalCount = legalMoveCount(beforePosition);
   final isForced = legalCount <= 1;
 
-  final playedBest = matchedEngineBest || winLoss <= 0.5;
+  // Matches Chess.com's Classification V2 table: Best requires playing the engine's #1 move
+  // (or ~0% win loss when no bestMove UCI is available), while 0.01%–2.0% loss is Excellent.
+  final playedBest = bestMove != null ? matchedEngineBest : winLoss <= 0.05;
   final onlyGood =
       !isForced &&
       isOnlyGoodMove(

@@ -79,8 +79,8 @@ const _displayedQualities = [
   MoveQuality.good,
   MoveQuality.book,
   MoveQuality.inaccuracy,
-  MoveQuality.miss,
   MoveQuality.mistake,
+  MoveQuality.miss,
   MoveQuality.blunder,
 ];
 
