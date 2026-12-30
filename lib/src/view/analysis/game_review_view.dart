@@ -269,10 +269,7 @@ class const GameReviewCard({required final AnalysisOptions options, super.key})
                         ],
                       ),
                       for (final quality in _displayedQualities)
-                        if ((quality != .miss && quality != .book) ||
-                            summary.white.countOf(quality) > 0 ||
-                            summary.black.countOf(quality) > 0)
-                          TableRow(
+                        TableRow(
                             children: [
                               InkWell(
                                 borderRadius: const BorderRadius.all(Radius.circular(6.0)),
