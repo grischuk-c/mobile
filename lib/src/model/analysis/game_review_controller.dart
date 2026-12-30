@@ -400,7 +400,8 @@ class GameReviewController(final AnalysisOptions options) extends Notifier<GameR
     // Cache live engine eval on the current node when usable so deeper moves in the line can
     // also be graded instantly.
     if (branch.eval case final eval? when _isUsableLiveEval(eval)) {
-      _evalCacheByFen[branch.position.fen] = _evalResultFromClientEval(eval);
+      final cached = _evalResultFromClientEval(eval);
+      if (cached != null) _evalCacheByFen[branch.position.fen] = cached;
     }
 
     final parentResult = _resolveCachedEval(parentNode);
