@@ -547,6 +547,43 @@ List<double> _volatilityWeights(List<double> whiteWins) {
   return weights;
 }
 
+/// Estimates a player's Elo rating from overall accuracy and non-book move count.
+///
+/// Mirrors `rating_from_accuracy` from Chess-Review, rounding to the nearest 25.
+int ratingFromAccuracy(double accuracy, int numMoves) {
+  const table = <(double, double)>[
+    (0.0, 100.0),
+    (40.0, 250.0),
+    (50.0, 450.0),
+    (60.0, 750.0),
+    (70.0, 1100.0),
+    (75.0, 1300.0),
+    (80.0, 1550.0),
+    (85.0, 1850.0),
+    (90.0, 2200.0),
+    (93.0, 2450.0),
+    (96.0, 2750.0),
+    (98.0, 3000.0),
+    (100.0, 3250.0),
+  ];
+
+  double rating = table.last.$2;
+  for (int i = 0; i < table.length - 1; i++) {
+    final lo = table[i];
+    final hi = table[i + 1];
+    if (accuracy <= hi.$1) {
+      final t = (accuracy - lo.$1) / (hi.$1 - lo.$1);
+      rating = lo.$2 + t * (hi.$2 - lo.$2);
+      break;
+    }
+  }
+  if (numMoves < 15) {
+    final k = numMoves / 15.0;
+    rating = 1200.0 + (rating - 1200.0) * k;
+  }
+  return (rating / 25.0).round() * 25;
+}
+
 /// Aggregated review statistics for one side.
 @immutable
 class SideReviewSummary {
@@ -559,6 +596,9 @@ class SideReviewSummary {
   final IMap<MoveQuality, int> counts;
   final double? accuracy;
   final int totalMoves;
+
+  /// Estimated game performance rating rounded to the nearest 25, or null if no graded moves.
+  int? get estimatedRating => accuracy != null ? ratingFromAccuracy(accuracy!, totalMoves) : null;
 
   int countOf(MoveQuality quality) => counts[quality] ?? 0;
 
@@ -607,6 +647,14 @@ class GameReviewSummary {
   final SideReviewSummary black;
   final IMap<UciPath, MoveReview> reviewsByPath;
   final bool usedServerAnalysis;
+
+  /// Returns a copy storing a live variation [review] badge without altering mainline game stats.
+  GameReviewSummary withVariationReview(MoveReview review) => GameReviewSummary(
+    white: white,
+    black: black,
+    reviewsByPath: reviewsByPath.add(review.path, review),
+    usedServerAnalysis: usedServerAnalysis,
+  );
 
   factory GameReviewSummary.fromReviews(
     Iterable<MoveReview> reviews, {

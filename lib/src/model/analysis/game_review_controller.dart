@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:dartchess/dartchess.dart';
+import 'package:deep_pick/deep_pick.dart';
 import 'package:fast_immutable_collections/fast_immutable_collections.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -9,15 +10,19 @@ import 'package:lichess_mobile/src/model/analysis/analysis_controller.dart';
 import 'package:lichess_mobile/src/model/analysis/game_review.dart';
 import 'package:lichess_mobile/src/model/common/chess.dart';
 import 'package:lichess_mobile/src/model/common/eval.dart';
+import 'package:lichess_mobile/src/model/common/node.dart';
 import 'package:lichess_mobile/src/model/common/uci.dart';
 import 'package:lichess_mobile/src/model/engine/engine.dart';
 import 'package:lichess_mobile/src/model/engine/engine_providers.dart';
 import 'package:lichess_mobile/src/model/engine/engine_spec.dart';
 import 'package:lichess_mobile/src/model/engine/engine_utils.dart';
+import 'package:lichess_mobile/src/model/engine/evaluation_mixin.dart';
 import 'package:lichess_mobile/src/model/engine/evaluation_preferences.dart';
 import 'package:lichess_mobile/src/model/engine/opening_book.dart';
 import 'package:lichess_mobile/src/model/engine/opponent_level.dart';
 import 'package:lichess_mobile/src/model/engine/position_evaluator.dart';
+import 'package:lichess_mobile/src/network/connectivity.dart';
+import 'package:lichess_mobile/src/network/socket.dart';
 import 'package:lichess_mobile/src/service/opening_service.dart';
 import 'package:lichess_mobile/src/service/weights_service.dart';
 import 'package:logging/logging.dart';
@@ -114,6 +119,13 @@ class GameReviewController(final AnalysisOptions options) extends Notifier<GameR
   bool _cancelled = false;
   Search? _activeSearch;
 
+  /// Cached MultiPV evaluations by FEN from Game Review & live variation checks.
+  final Map<String, _PositionEvalResult> _evalCacheByFen = {};
+
+  /// Mainline paths covered by the most recent Game Review run (kept immutable during variation
+  /// exploration so sideline grading never overwrites mainline reviews or game stats).
+  final Set<UciPath> _mainlinePaths = {};
+
   @override
   GameReviewState build() {
     ref.onDispose(() {
@@ -151,6 +163,10 @@ class GameReviewController(final AnalysisOptions options) extends Notifier<GameR
     if (steps.isEmpty) return;
 
     _cancelled = false;
+    _evalCacheByFen.clear();
+    _mainlinePaths
+      ..clear()
+      ..addAll(steps.map((s) => s.path));
     final bookCount = await _countContiguousBookMoves(analysisState.variant, steps);
     if (!ref.mounted || _cancelled) return;
 
@@ -217,6 +233,11 @@ class GameReviewController(final AnalysisOptions options) extends Notifier<GameR
     // Pause live position evaluation so navigating with < / > never interrupts the shared engine.
     ref.read(positionEvaluatorProvider(analysisState.evaluationContext).notifier).stop();
 
+    final analysisSocket = ref.read(analysisControllerProvider(options).notifier).analysisSocket;
+    final deviceOnline = ref.read(isDeviceOnlineProvider);
+    bool cloudEnabled = deviceOnline && analysisSocket.isConnected;
+    int consecutiveCloudMisses = 0;
+
     final subscription = ref.listen<AsyncValue<Engine>>(engineProvider(spec), (_, _) {});
     try {
       final engine = await ref.read(engineProvider(spec).future);
@@ -232,25 +253,63 @@ class GameReviewController(final AnalysisOptions options) extends Notifier<GameR
         final position = posIndex < steps.length
             ? steps[posIndex].beforePosition
             : steps.last.afterPosition;
+        final nodePath = posIndex == 0 ? UciPath.empty : steps[posIndex - 1].path;
+        final existingNodeEval = posIndex == 0
+            ? analysisState.root.eval
+            : steps[posIndex - 1].branch.eval;
 
         final needsMultiPv2 =
             !pass1.hasServerEvals ||
             pass1.greatCandidateIndices.contains(posIndex) ||
             pass1.missingEvalIndices.contains(posIndex);
+        final wantedMultiPv = needsMultiPv2 ? targetMultiPv : 1;
 
-        final result = await _evaluatePosition(
+        _PositionEvalResult? result;
+
+        // 1. Reuse any CloudEval already cached on the game tree (zero network, zero CPU).
+        if (existingNodeEval is CloudEval && existingNodeEval.pvs.isNotEmpty) {
+          result = _evalResultFromClientEval(existingNodeEval);
+        }
+
+        // 2. Ask the existing /analysis/socket/v5 WebSocket for a CloudEval using Lichess's
+        // existing kLocalEngineAfterCloudEvalDelay timeout; stop after 2 consecutive misses.
+        if (result == null &&
+            cloudEnabled &&
+            !position.isGameOver &&
+            position.ply < 40) {
+          final cloudEval = await _fetchCloudEvalViaSocket(
+            socket: analysisSocket,
+            position: position,
+            path: nodePath,
+            multiPv: wantedMultiPv,
+          );
+          if (!ref.mounted || _cancelled) break;
+          if (cloudEval != null && cloudEval.pvs.isNotEmpty) {
+            consecutiveCloudMisses = 0;
+            result = _evalResultFromClientEval(cloudEval);
+          } else {
+            consecutiveCloudMisses++;
+            if (consecutiveCloudMisses >= 2) {
+              cloudEnabled = false;
+            }
+          }
+        }
+
+        // 3. Fall back to on-device Stockfish 19.
+        result ??= await _evaluatePosition(
           engine: engine,
           position: position,
           variant: analysisState.variant,
           depth: targetDepth,
           threads: evalPrefs.numEngineCores,
-          multiPv: needsMultiPv2 ? targetMultiPv : 1,
+          multiPv: wantedMultiPv,
           gameToken: reviewGameToken,
         );
         if (!ref.mounted || _cancelled) break;
 
         if (result != null) {
           localCache[posIndex] = result;
+          _evalCacheByFen[position.fen] = result;
         }
 
         _recomputeAffectedMoves(
@@ -313,7 +372,182 @@ class GameReviewController(final AnalysisOptions options) extends Notifier<GameR
     _cancelled = true;
     _activeSearch?.stop();
     _activeSearch = null;
+    _evalCacheByFen.clear();
+    _mainlinePaths.clear();
     state = GameReviewState(depth: state.depth);
+  }
+
+  /// Grades an alternative/variation move live after Game Review has run, without altering the
+  /// finished game's mainline counts or accuracy.
+  void tryGradeVariation(UciPath path) {
+    final summary = state.summary;
+    if (summary == null || state.isRunning || path.isEmpty) return;
+    if (_mainlinePaths.contains(path)) return;
+
+    final analysisState = ref.read(analysisControllerProvider(options)).value;
+    if (analysisState == null || !analysisState.isComputerAnalysisAllowed) return;
+
+    final branches = analysisState.root.branchesOn(path).toList();
+    if (branches.isEmpty) return;
+
+    final branch = branches.last;
+    final parentNode = branches.length > 1 ? branches[branches.length - 2] : analysisState.root;
+    final prevBranch = branches.length > 1 ? branches[branches.length - 2] : null;
+    final prevParentPos = branches.length > 2
+        ? branches[branches.length - 3].position
+        : (branches.length == 2 ? analysisState.root.position : null);
+
+    // Cache live engine eval on the current node when usable so deeper moves in the line can
+    // also be graded instantly.
+    if (branch.eval case final eval? when _isUsableLiveEval(eval)) {
+      _evalCacheByFen[branch.position.fen] = _evalResultFromClientEval(eval);
+    }
+
+    final parentResult = _resolveCachedEval(parentNode);
+    if (parentResult == null) return;
+
+    final playedUci = branch.sanMove.move.uci;
+    ExternalEval? playedEvalOverride;
+    ExternalEval? altBestEval;
+    double? altBestWin;
+    final mover = parentNode.position.turn;
+
+    for (final line in parentResult.lines) {
+      if (line.bestMove == playedUci) {
+        playedEvalOverride ??= line;
+      } else {
+        final w = evalWinPctForSide(line, mover);
+        if (altBestWin == null || w > altBestWin) {
+          altBestWin = w;
+          altBestEval = line;
+        }
+      }
+    }
+
+    // Fast path: move matched one of the parent's cached MultiPV lines.
+    // Live path: wait until the new position has a usable eval (CloudEval or depth >= min(12, depth)).
+    final afterEval = branch.position.isCheckmate
+        ? ExternalEval(cp: null, mate: branch.position.turn == .white ? -1 : 1)
+        : (branch.position.isStalemate || branch.position.isInsufficientMaterial)
+        ? const ExternalEval(cp: 0, mate: null)
+        : playedEvalOverride ??
+              (branch.eval != null && _isUsableLiveEval(branch.eval!)
+                  ? _evalResultFromClientEval(branch.eval!)?.primary
+                  : _evalCacheByFen[branch.position.fen]?.primary);
+
+    if (afterEval == null) return;
+
+    final prevReview = prevBranch != null ? summary.reviewsByPath[path.penultimate] : null;
+    final review = gradeMove(
+      ply: branch.position.ply,
+      path: path,
+      san: branch.sanMove.san,
+      move: branch.sanMove.move,
+      previousMove: prevBranch?.sanMove.move,
+      previousPosition: prevParentPos,
+      beforePosition: parentNode.position,
+      afterPosition: branch.position,
+      mover: mover,
+      evalBefore: parentResult.primary,
+      evalAfter: afterEval,
+      playedEvalOverride: playedEvalOverride,
+      bestEvalForOnlyGood: parentResult.primary,
+      secondBestEvalBefore: altBestEval,
+      prevOpponentWinBefore: prevReview?.winBefore,
+      prevOpponentWinLoss: prevReview?.winLoss,
+      bestMove: parentResult.bestMove,
+    );
+
+    final existing = summary.reviewsByPath[path];
+    if (existing != null &&
+        existing.quality == review.quality &&
+        existing.winLoss == review.winLoss) {
+      return;
+    }
+
+    state = state.copyWith(summary: summary.withVariationReview(review));
+  }
+
+  bool _isUsableLiveEval(ClientEval eval) =>
+      eval is CloudEval || (eval is LocalEval && eval.depth >= math.min(12, state.depth));
+
+  _PositionEvalResult? _resolveCachedEval(ViewNode node) {
+    final cached = _evalCacheByFen[node.position.fen];
+    if (cached != null) return cached;
+    if (node.eval case final eval? when eval.pvs.isNotEmpty) {
+      return _evalResultFromClientEval(eval);
+    }
+    if (node is ViewBranch) {
+      final serverEval = serverEvalForPosition(node);
+      if (serverEval != null) {
+        return _PositionEvalResult(
+          primary: serverEval,
+          lines: [serverEval],
+          bestMove: serverEval.bestMove,
+        );
+      }
+    }
+    return null;
+  }
+
+  _PositionEvalResult? _evalResultFromClientEval(ClientEval eval) {
+    if (eval.pvs.isEmpty) return null;
+    final lines = [
+      for (final pv in eval.pvs)
+        ExternalEval(
+          cp: pv.cp,
+          mate: pv.mate,
+          depth: eval.depth,
+          bestMove: pv.moves.firstOrNull,
+        ),
+    ];
+    final primary = lines.first;
+    return _PositionEvalResult(
+      primary: primary,
+      secondary: lines.length > 1 ? lines[1] : null,
+      lines: lines,
+      bestMove: primary.bestMove,
+    );
+  }
+
+  Future<CloudEval?> _fetchCloudEvalViaSocket({
+    required SocketClient socket,
+    required Position position,
+    required UciPath path,
+    required int multiPv,
+  }) async {
+    try {
+      socket.send('evalGet', {
+        'fen': position.fen,
+        'path': path.value,
+        if (position.rule != Rule.chess) 'variant': Variant.fromRule(position.rule).name,
+        'mpv': multiPv,
+      });
+
+      await for (final event in socket.stream
+          .where((e) => e.topic == 'evalHit')
+          .timeout(kLocalEngineAfterCloudEvalDelay)) {
+        final hitPath = pick(event.data, 'path').asStringOrThrow();
+        if (hitPath != path.value) continue;
+
+        final nodes = pick(event.data, 'knodes').asIntOrThrow() * 1000;
+        final depth = pick(event.data, 'depth').asIntOrThrow();
+        final pvs = pick(event.data, 'pvs')
+            .asListOrThrow(
+              (pv) => PvData(
+                moves: pv('moves').asStringOrThrow().split(' ').toIList(),
+                cp: pv('cp').asIntOrNull(),
+                mate: pv('mate').asIntOrNull(),
+              ),
+            )
+            .toIList();
+
+        return CloudEval(depth: depth, nodes: nodes, pvs: pvs, position: position);
+      }
+    } catch (e, st) {
+      _logger.fine('Cloud eval via socket timed out or unavailable', e, st);
+    }
+    return null;
   }
 
   static String _normalizeStandardUci(SanMove sanMove) {

@@ -143,6 +143,10 @@ class AnalysisController(final AnalysisOptions options)
   @protected
   late SocketClient socketClient;
 
+  /// Public handle to the active `/analysis/socket/v5` client so Game Review can reuse it for
+  /// `evalGet` / `evalHit` cloud evaluations without opening a duplicate socket.
+  SocketClient get analysisSocket => socketClient;
+
   @override
   @protected
   Root get positionTree => _root;
@@ -437,6 +441,8 @@ class AnalysisController(final AnalysisOptions options)
   @override
   void onCurrentPathEvalChanged(bool isSameEvalString) {
     _refreshCurrentNode(recomputeRootView: !isSameEvalString);
+    final reviewCtrl = ref.read(gameReviewControllerProvider(options).notifier);
+    reviewCtrl.tryGradeVariation(state.requireValue.currentPath);
   }
 
   void _refreshCurrentNode({bool recomputeRootView = false}) {
@@ -743,6 +749,7 @@ class AnalysisController(final AnalysisOptions options)
 
     if (pathChange) {
       state = AsyncData(state.requireValue.copyWith(engineInThreatMode: false));
+      ref.read(gameReviewControllerProvider(options).notifier).tryGradeVariation(path);
       requestEval();
     }
   }

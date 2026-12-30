@@ -403,5 +403,45 @@ void main() {
 
       expect(review.quality, MoveQuality.best);
     });
+
+    test('estimates rating from accuracy and keeps variation badges separate from stats', () {
+      expect(ratingFromAccuracy(100.0, 20), 3250);
+      expect(ratingFromAccuracy(80.0, 20), 1550);
+      expect(ratingFromAccuracy(50.0, 20), 450);
+
+      final root = Root.fromPgnMoves('e4 e5 Nf3');
+      final steps = collectMainlineSteps(root.view);
+      final base = GameReviewSummary.fromReviews([
+        MoveReview(
+          ply: 1,
+          path: steps[0].path,
+          san: 'e4',
+          mover: .white,
+          quality: .best,
+          winBefore: 52.0,
+          winAfter: 52.0,
+          winLoss: 0.0,
+          accuracy: 100.0,
+        ),
+      ], usedServerAnalysis: false);
+
+      final variation = MoveReview(
+        ply: 2,
+        path: steps[1].path,
+        san: 'e5',
+        mover: .black,
+        quality: .mistake,
+        winBefore: 48.0,
+        winAfter: 33.0,
+        winLoss: 15.0,
+        accuracy: 50.0,
+      );
+      final updated = base.withVariationReview(variation);
+
+      expect(updated.reviewsByPath[steps[1].path]?.quality, MoveQuality.mistake);
+      expect(updated.white.totalMoves, 1);
+      expect(updated.black.totalMoves, 0);
+      expect(updated.black.countOf(.mistake), 0);
+    });
   });
 }

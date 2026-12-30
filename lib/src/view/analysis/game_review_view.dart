@@ -240,11 +240,23 @@ class const GameReviewCard({required final AnalysisOptions options, super.key})
                       TableRow(
                         children: [
                           Center(
-                            child: Text(
-                              summary.white.accuracy != null
-                                  ? '${summary.white.accuracy!.round()}%'
-                                  : '—',
-                              style: const TextStyle(fontWeight: .bold, fontSize: 16),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 10.0, vertical: 3.0),
+                              decoration: BoxDecoration(
+                                color: Colors.white,
+                                borderRadius: const BorderRadius.all(Radius.circular(6.0)),
+                                border: Border.all(color: Colors.grey.shade400),
+                              ),
+                              child: Text(
+                                summary.white.accuracy != null
+                                    ? '${summary.white.accuracy!.round()}%'
+                                    : '—',
+                                style: const TextStyle(
+                                  fontWeight: .bold,
+                                  fontSize: 15,
+                                  color: Colors.black,
+                                ),
+                              ),
                             ),
                           ),
                           Center(
@@ -259,11 +271,90 @@ class const GameReviewCard({required final AnalysisOptions options, super.key})
                             ),
                           ),
                           Center(
-                            child: Text(
-                              summary.black.accuracy != null
-                                  ? '${summary.black.accuracy!.round()}%'
-                                  : '—',
-                              style: const TextStyle(fontWeight: .bold, fontSize: 16),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 10.0, vertical: 3.0),
+                              decoration: BoxDecoration(
+                                color: Colors.black,
+                                borderRadius: const BorderRadius.all(Radius.circular(6.0)),
+                                border: Border.all(color: Colors.grey.shade700),
+                              ),
+                              child: Text(
+                                summary.black.accuracy != null
+                                    ? '${summary.black.accuracy!.round()}%'
+                                    : '—',
+                                style: const TextStyle(
+                                  fontWeight: .bold,
+                                  fontSize: 15,
+                                  color: Colors.white,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      TableRow(
+                        children: [
+                          Center(
+                            child: Padding(
+                              padding: const EdgeInsets.only(top: 6.0, bottom: 4.0),
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10.0,
+                                  vertical: 3.0,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: Colors.white,
+                                  borderRadius: const BorderRadius.all(Radius.circular(6.0)),
+                                  border: Border.all(color: Colors.grey.shade400),
+                                ),
+                                child: Text(
+                                  summary.white.estimatedRating != null
+                                      ? '${summary.white.estimatedRating}'
+                                      : '—',
+                                  style: const TextStyle(
+                                    fontWeight: .bold,
+                                    fontSize: 14,
+                                    color: Colors.black,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                          Center(
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 6.0),
+                              child: Text(
+                                'Est. Rating',
+                                style: Theme.of(
+                                  context,
+                                ).textTheme.bodySmall?.copyWith(color: subtleColor),
+                              ),
+                            ),
+                          ),
+                          Center(
+                            child: Padding(
+                              padding: const EdgeInsets.only(top: 6.0, bottom: 4.0),
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10.0,
+                                  vertical: 3.0,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: Colors.black,
+                                  borderRadius: const BorderRadius.all(Radius.circular(6.0)),
+                                  border: Border.all(color: Colors.grey.shade700),
+                                ),
+                                child: Text(
+                                  summary.black.estimatedRating != null
+                                      ? '${summary.black.estimatedRating}'
+                                      : '—',
+                                  style: const TextStyle(
+                                    fontWeight: .bold,
+                                    fontSize: 14,
+                                    color: Colors.white,
+                                  ),
+                                ),
+                              ),
                             ),
                           ),
                         ],
